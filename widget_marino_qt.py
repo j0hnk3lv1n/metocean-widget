@@ -1772,7 +1772,9 @@ def wind_ratio_series(d, z_target):
 
 
 def apply_wind_height(d, z):
-    """Pasa el viento (ahora y serie, medio y rachas) de 10 m a z metros. La dirección no cambia."""
+    """Pasa el viento (ahora y serie, medio y rachas) de 10 m a z metros. La dirección no cambia.
+    Guarda antes el viento a 10 m (wind10_series): la escala Beaufort es siempre a 10 m."""
+    d["wind10_series"] = [(r[0], r[1]) for r in d.get("wind_series") or []]
     if z == 10 or not d.get("wind_series"):
         return d
     f = wind_ratio_series(d, z)
@@ -4680,10 +4682,43 @@ def dir_at(series, t):
     return b if abs(a - t) <= 5400 else None
 
 
+# Escala Beaufort (OMM, viento medio a 10 m en nudos): fuerza n mientras el viento esté por debajo de su tope.
+BEAUFORT = ((0, "Calm", 0.5), (1, "Light air", 3.5), (2, "Light breeze", 6.5), (3, "Gentle breeze", 10.5),
+            (4, "Moderate breeze", 16.5), (5, "Fresh breeze", 21.5), (6, "Strong breeze", 27.5), (7, "Near gale", 33.5),
+            (8, "Gale", 40.5), (9, "Strong gale", 47.5), (10, "Storm", 55.5), (11, "Violent storm", 63.5),
+            (12, "Hurricane force", math.inf))
+# Estado de la mar (OMM código 3700, escala Douglas): número 0–9 por la altura significativa total (tope, m).
+SEA_STATES = ((0, "Calm (glassy)", 0.0), (1, "Calm (rippled)", 0.1), (2, "Smooth", 0.5), (3, "Slight", 1.25),
+              (4, "Moderate", 2.5), (5, "Rough", 4.0), (6, "Very rough", 6.0), (7, "High", 9.0), (8, "Very high", 14.0),
+              (9, "Phenomenal", math.inf))
+
+
+def beaufort(kn):
+    """(fuerza, nombre) del viento medio a 10 m, o None."""
+    if kn is None:
+        return None
+    return next(((n, nm) for n, nm, top in BEAUFORT if kn < top), BEAUFORT[-1][:2])
+
+
+def sea_state(hs):
+    """(código 0–9, nombre) de la altura significativa total, o None."""
+    if hs is None:
+        return None
+    return next(((n, nm) for n, nm, top in SEA_STATES if hs <= top), SEA_STATES[-1][:2])
+
+
+def wind10_at(d, t):
+    """Viento medio a 10 m en t (aunque se muestre a 50 m): para la escala Beaufort."""
+    ser = d.get("wind10_series") or [(r[0], r[1]) for r in d.get("wind_series") or []]
+    return at(ser, t)
+
+
 # Límites de seguridad del proyecto: (sección, dato, nombre, unidad). La marea tiene máximo y mínimo.
-LIMIT_ITEMS = {"wind": (("wind", "Wind (mean)", "kn"), ("gusts", "Gusts", "kn")),
+# «bft» y «ss» son escalas: el límite es la fuerza / el estado máximo permitido.
+LIMIT_ITEMS = {"wind": (("wind", "Wind (mean)", "kn"), ("gusts", "Gusts", "kn"), ("bft", "Beaufort", "0–12")),
                "cur": (("total", "Total current", "kn"), ("tidal", "Tidal current", "kn")),
-               "wave": (("total", "Hs total sea", "m"), ("swell", "Swell", "m"), ("windsea", "Wind sea", "m")),
+               "wave": (("total", "Hs total sea", "m"), ("ss", "Sea state", "0–9"), ("swell", "Swell", "m"),
+                        ("windsea", "Wind sea", "m")),
                "tide": (("high", "Tide higher than", "m"), ("low", "Tide lower than", "m"))}
 
 
@@ -4702,6 +4737,14 @@ def over(st, kind, comp, v):
         return False
     if kind == "tide" and comp is None:
         return over(st, "tide", "high", v) or over(st, "tide", "low", v)
+    if kind == "wind" and comp == "bft":             # v = viento a 10 m
+        L = limit_of(st, "wind", "bft")
+        return L is not None and beaufort(v)[0] > L
+    if kind == "wave" and comp == "ss":              # v = Hs total
+        L = limit_of(st, "wave", "ss")
+        return L is not None and sea_state(v)[0] > L
+    if kind == "wave" and comp == "total" and over(st, "wave", "ss", v):
+        return True                                  # (el Hs también se pinta en rojo si pasa el estado de la mar)
     L = limit_of(st, kind, comp)
     if L is None:
         return False
@@ -6705,13 +6748,18 @@ class Section(QFrame):
                     "in degrees is where it comes FROM (meteorological convention).\n"
                     "Click the WIND title to switch between 10 m and 50 m.")
             ws, wd, wg = d["wind"]
+            w10 = wind10_at(d, d["now"])
+            bf = beaufort(w10)
+            bft_txt = f"Bft {bf[0]}" if bf else ""
+            bft_over = over(st, "wind", "bft", w10)
             gsub = st.shown("wind", "gusts")
             self.rows["wind"].bind("wind", ("wind", "gusts" if gsub else None) if st.shown("wind", "wind")
                                    else ("gusts", None), self.app)
             if st.shown("wind", "wind"):
+                gtxt = f"Gusts {fnum(wg, 1)}{TS}kn" if st.shown("wind", "gusts") else ""
                 self.rows["wind"].set(None if wd is None else wd + 180, f"{fnum(ws, 1)}{TS}kn {fdir(wd)}",
-                                      f"Gusts {fnum(wg, 1)}{TS}kn" if st.shown("wind", "gusts") else "",
-                                      (over(st, "wind", "wind", ws), over(st, "wind", "gusts", wg)))
+                                      " · ".join(x for x in (bft_txt, gtxt) if x),
+                                      (over(st, "wind", "wind", ws) or bft_over, over(st, "wind", "gusts", wg)))
             else:
                 self.rows["wind"].set(None if wd is None else wd + 180, f"Gusts {fnum(wg, 1)}{TS}kn {fdir(wd)}",
                                       alarm=(over(st, "wind", "gusts", wg), False))
@@ -6752,6 +6800,9 @@ class Section(QFrame):
                 self.rows[key].bind("wave", (key, None), self.app)
             hm = hmax(hs, tp)                                # ola máxima esperable (3 h)
             hm_txt = f"Max ≈ {fnum(hm, 1, TS + 'm')} in {HMAX_HOURS} h" if hm is not None else ""
+            ss = sea_state(hs)                               # estado de la mar (OMM 0–9)
+            if ss:
+                hm_txt = f"SS {ss[0]} {ss[1]}" + (f" · {hm_txt}" if hm_txt else "")
             if cx:
                 self.rows["total"].set(cross_arrows(cx), f"{fnum(hs, 1, TS + 'm')} · Crossed sea", hm_txt,
                                        alarm=(over(st, "wave", "total", hs), False))
@@ -9983,7 +10034,8 @@ The small grey lines below it add detail (gusts, swell, the next high water…).
 <li>To move a section out of the box, drag it <b>up or down</b> (or from its top part).</li>
 </ul>
 <h3>Safety limits</h3>
-<p>Menu ▸ <b>Safety limits…</b> sets the project limits (wind, gusts, current, waves, tide above / below).
+<p>Menu ▸ <b>Safety limits…</b> sets the project limits (wind, gusts, <b>Beaufort</b>, current, waves,
+<b>sea state</b>, tide above / below). Beaufort and sea state are the highest force / state allowed (e.g. 5 and 4).
 When a value goes past its limit, the part of the curve beyond it, the value now and the cursor values turn
 <b style="color:@err@">red</b>, and a dashed red line marks the limit on the chart, with its value on the scale.</p>
 <h3>No signal</h3>
@@ -10037,6 +10089,11 @@ work at height. (Menu ▸ Sections ▸ Wind ▸ Wind height.)</li>
 <p style="color:@dim@">How 50 m is worked out: the widget takes the model wind at 10 m and at 100 m (ECMWF; 80 m if not
 available) and follows the logarithmic wind profile between them, hour by hour. Without upper data it uses the
 standard open-sea rule (≈ +20 %). Gusts are scaled by the same factor, and the direction is kept.</p>
+<h3>Beaufort scale (Bft)</h3>
+<p>Under the wind value: <b>Bft 4</b>, the Beaufort force (0–12) of the mean wind <b>at 10 m</b> — also when the
+widget shows 50 m, because the scale is defined at 10 m. It is the one for now, or for the cursor time.
+3 Gentle breeze 7–10 kn · 4 Moderate 11–16 · 5 Fresh 17–21 · 6 Strong 22–27 · 7 Near gale 28–33 ·
+8 Gale 34–40 · 9 Strong gale 41–47 · 10 Storm 48–55. A maximum Beaufort can be set in Safety limits.</p>
 <h3>Direction: where it comes FROM</h3>
 <p>Wind is named after where it comes <b>from</b>. <b>Wind N 000°</b> blows from the north
 towards the south. The arrows on the chart point the way the air is moving.</p>
@@ -10081,6 +10138,10 @@ models) and estimates the tidal part itself.</p>
 the average of the highest third of the waves. Individual waves vary a lot:
 about <b>1 in 7</b> waves is higher than Hs, and the highest wave in an hour can be
 <b>up to twice Hs</b>.</p>
+<h3>Sea state (SS)</h3>
+<p>Under the waves value: <b>SS 3 Slight</b>, the WMO sea state (code 3700, Douglas scale, 0–9) from Hs — for now or
+for the cursor time. 2 Smooth ≤ 0.5 m · 3 Slight ≤ 1.25 m · 4 Moderate ≤ 2.5 m · 5 Rough ≤ 4 m · 6 Very rough ≤ 6 m ·
+7 High ≤ 9 m. A maximum sea state can be set in Safety limits.</p>
 <h3>Period</h3>
 <p>The seconds between two crests. A long period (12 s and more) means a powerful, long
 swell that makes vessels pitch and roll even if it looks low; a short period (under 6 s)
@@ -10334,7 +10395,9 @@ Las líneas grises pequeñas de debajo dan detalle (rachas, mar de fondo, próxi
 <li>Para sacar una sección de la caja, arrástrala <b>hacia arriba o abajo</b> (o desde su parte de arriba).</li>
 </ul>
 <h3>Límites de seguridad</h3>
-<p>Menú ▸ <b>Safety limits…</b> fija los límites del proyecto (viento, rachas, corriente, olas, marea por encima / por debajo).
+<p>Menú ▸ <b>Safety limits…</b> fija los límites del proyecto (viento, rachas, <b>Beaufort</b>, corriente, olas,
+<b>estado de la mar</b>, marea por encima / por debajo). Beaufort y estado de la mar son la fuerza / el estado máximo
+permitido (p. ej. 5 y 4).
 Cuando un valor pasa su límite, el tramo de la curva que lo pasa, el valor de ahora y los valores del cursor se ponen en
 <b style="color:@err@">rojo</b>, y una línea roja discontinua marca el límite en el gráfico, con su valor en la escala.</p>
 <h3>Sin señal</h3>
@@ -10390,6 +10453,11 @@ izados y trabajos en altura. (Menú ▸ Sections ▸ Wind ▸ Wind height.)</li>
 <p style="color:@dim@">Cómo se calcula el de 50 m: el widget toma el viento del modelo a 10 m y a 100 m (ECMWF; 80 m si no
 hay) y sigue el perfil logarítmico del viento entre los dos, hora a hora. Sin datos altos usa la regla estándar
 de mar abierto (≈ +20 %). Las rachas se escalan con el mismo factor y la dirección no cambia.</p>
+<h3>Escala Beaufort (Bft)</h3>
+<p>Debajo del viento: <b>Bft 4</b>, la fuerza Beaufort (0–12) del viento medio <b>a 10 m</b> — también cuando el
+widget muestra 50 m, porque la escala se define a 10 m. Es la de ahora o la del instante del cursor.
+3 Flojo 7–10 kn · 4 Bonancible 11–16 · 5 Fresquito 17–21 · 6 Fresco 22–27 · 7 Frescachón 28–33 ·
+8 Temporal 34–40 · 9 Temporal fuerte 41–47 · 10 Temporal duro 48–55. En Safety limits se puede poner un Beaufort máximo.</p>
 <h3>Dirección: de DÓNDE viene</h3>
 <p>El viento se nombra por donde <b>viene</b>. <b>Wind N 000°</b> sopla del norte hacia el sur.
 Las flechas del gráfico apuntan hacia donde se mueve el aire.</p>
@@ -10434,6 +10502,10 @@ modelos) y estima él mismo la parte de marea.</p>
 <p>La altura del mar, en metros, tal como la estimaría un observador con experiencia: la media
 del tercio más alto de las olas. Las olas sueltas varían mucho: más o menos <b>1 de cada 7</b>
 es más alta que Hs, y la ola más alta en una hora puede llegar a <b>el doble de Hs</b>.</p>
+<h3>Estado de la mar (SS)</h3>
+<p>Debajo de las olas: <b>SS 3 Slight</b>, el estado de la mar de la OMM (código 3700, escala Douglas, 0–9) a partir de
+Hs — el de ahora o el del instante del cursor. 2 Rizada ≤ 0,5 m · 3 Marejadilla ≤ 1,25 m · 4 Marejada ≤ 2,5 m ·
+5 Fuerte marejada ≤ 4 m · 6 Gruesa ≤ 6 m · 7 Muy gruesa ≤ 9 m. En Safety limits se puede poner un estado máximo.</p>
 <h3>Periodo</h3>
 <p>Los segundos entre dos crestas. Un periodo largo (12 s o más) es un mar de fondo largo y
 potente que hace cabecear y balancear al barco aunque parezca bajo; un periodo corto
