@@ -1,0 +1,6 @@
+PySide6
+numpy
+openpyxl
+pypdf
+pyserial
+copernicusmarine
