@@ -2807,7 +2807,25 @@ class _PickerHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _local_ok(self, post=False):
+        """Seguridad: el servidor solo atiende a su propia página y al propio widget, no a cualquier web abierta
+        en el navegador. «Host» tiene que ser este PC con este puerto (una dirección de internet que apunte a
+        127.0.0.1 no sirve) y una orden POST de un navegador tiene que venir de esta misma página (el navegador
+        pone «Origin» y «Sec-Fetch-Site»; el widget nuevo que pide cerrar al viejo no los pone)."""
+        port = self.server.server_address[1]
+        mine = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if (self.headers.get("Host") or "").strip().lower() not in mine:
+            return False
+        if not post:
+            return True
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin and origin not in {"http://" + h for h in mine}:
+            return False
+        return (self.headers.get("Sec-Fetch-Site") or "").strip().lower() in ("", "same-origin", "none")
+
     def do_GET(self):
+        if not self._local_ok():
+            return self._send(403, "forbidden", "text/plain")
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
             self._send(200, self.server.page, "text/html; charset=utf-8")
@@ -2818,12 +2836,16 @@ class _PickerHandler(http.server.BaseHTTPRequestHandler):
             self._send(404, "not found", "text/plain")
 
     def do_POST(self):
+        if not self._local_ok(post=True):
+            return self._send(403, '{"ok":false}', "application/json")
         if self.path == "/quit":                       # otra copia del widget toma el relevo
             self._send(200, '{"ok":true}', "application/json")
             self.server.on_quit()
             return
         if self.path != "/select":
             return self._send(404, "not found", "text/plain")
+        if "application/json" not in (self.headers.get("Content-Type") or "").lower():
+            return self._send(415, '{"ok":false}', "application/json")   # (un formulario de otra web no vale)
         try:
             n = int(self.headers.get("Content-Length", 0))
             d = json.loads(self.rfile.read(n).decode("utf-8"))
@@ -17020,7 +17042,30 @@ class AppData:
         age = time.time() - raw["t"]
         # (age < −5 min: descargado con el reloj del PC adelantado y luego corregido —sincronización con el
         #  GPS del barco—; sin esto no volvería a descargar hasta que el reloj alcanzara esa hora)
+        if self.part_failed() and time.time() >= getattr(self, "_pf_next", 0):
+            return True                                  # (una fuente falló: se reintenta antes, a su turno)
         return age >= max(FULL_EVERY_MIN, self.interval()) * 60 - 30 or age < -300
+
+    # Si falla una sola fuente (viento u oleaje/marea) y las demás llegan, se reintenta cada vez más espaciado
+    # —1, 2, 5, 10 y luego cada 15 min— en vez de esperar a la próxima descarga (30 min, o hasta 3 h). Sin
+    # conexión sigue _retry_t (cada 2 min). Copernicus tiene su propio reintento (1 h).
+    PART_RETRY_S = (60, 120, 300, 600, 900)
+
+    def part_failed(self, raw=None):
+        raw = self.raw if raw is None else raw
+        if not raw:
+            return []
+        bad = set(raw.get("errs") or {}) | {k for k, v in (raw.get("kept") or {}).items() if v}
+        return sorted(bad & {"marine", "wind"})
+
+    def _note_part_fail(self, r, prev):
+        """Tras una descarga: cuenta los reintentos de la fuente que falla (vuelve a 0 si todo llegó)."""
+        if not self.part_failed(r):
+            self._pf_n, self._pf_next = 0, 0.0
+            return
+        same = bool(prev) and km(prev["pos"][0], prev["pos"][1], r["pos"][0], r["pos"][1]) < REFETCH_KM
+        n = min((getattr(self, "_pf_n", 0) if same and self.part_failed(prev) else 0) + 1, len(self.PART_RETRY_S))
+        self._pf_n, self._pf_next = n, time.time() + self.PART_RETRY_S[n - 1]
 
     def auto_refresh(self):
         """Cada minuto: descarga solo si toca (también tras suspender el PC). Sin conexión ya reintenta
@@ -17167,6 +17212,8 @@ class AppData:
             self.refresh(force=True)
             return
         if r is not None:
+            if r is not self.raw:                        # (descarga nueva, no un recálculo)
+                self._note_part_fail(r, self.raw)
             self.raw = r
             threading.Thread(target=save_cache, args=(r, d.get("metar")), daemon=True).start()
         self.render(d)
@@ -17211,6 +17258,8 @@ class AppData:
         if errs:
             txt += " · ⚠ no " + ", ".join(self.PART_NAMES.get(k, k) for k in errs)
             col = COL["err"]
+        if self.part_failed() and getattr(self, "_pf_next", 0) > time.time():
+            txt += f" · retry {local(self._pf_next, off)}"
         for k, e in errs.items():
             tips.append(f"{self.PART_NAMES.get(k, k)}: {e}")
         for k, v in kept.items():
