@@ -13770,7 +13770,7 @@ class _dp_bg:
     def __enter__(self):
         if _DP_BUSY["n"] == 0:
             _DP_BUSY["iv"] = sys.getswitchinterval()
-            sys.setswitchinterval(0.0002)
+            sys.setswitchinterval(0.001)
         _DP_BUSY["n"] += 1
 
     def __exit__(self, *a):
@@ -13789,7 +13789,8 @@ def dp_env_async(key, vessel, env, case):
     if key in _DP_ENV:
         _DP_JOB["last"] = _DP_ENV[key]
         return _DP_ENV[key]
-    _DP_JOB["want"] = (key, json.loads(json.dumps(vessel)), dict(env), case)
+    if _DP_JOB["want"] is None or _DP_JOB["want"][0] != key:   # (la misma ya en marcha: no se vuelve a empezar)
+        _DP_JOB["want"] = (key, json.loads(json.dumps(vessel)), dict(env), case)
     th = _DP_JOB["thread"]
     if th is None or not th.is_alive():
         def work():
@@ -13849,7 +13850,8 @@ def dp_series(st, d, hdg):
     cache = _DP_SER["cache"]
     if key in cache:
         return cache[key]
-    _DP_SER["want"] = (key, d, hdg, json.loads(json.dumps(c)))
+    if _DP_SER["want"] is None or _DP_SER["want"][0] != key:   # (la misma ya en marcha: no se vuelve a empezar)
+        _DP_SER["want"] = (key, d, hdg, json.loads(json.dumps(c)))
     th = _DP_SER["thread"]
     if th is None or not th.is_alive():
         def work():
