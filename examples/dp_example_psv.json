@@ -1,0 +1,13 @@
+{
+  "name": "Example PSV 80 m (invented, for testing)",
+  "type": "supply", "dp_class": 2,
+  "loa": 80, "lpp": 74, "beam": 18, "draft": 6.0,
+  "thrusters": [
+    {"name": "Bow tunnel 1", "kind": "tunnel",  "x": 33,  "y": 0,  "power_kw": 880,  "group": "SB"},
+    {"name": "Bow tunnel 2", "kind": "tunnel",  "x": 30,  "y": 0,  "power_kw": 880,  "group": "PS"},
+    {"name": "Bow azimuth",  "kind": "azimuth", "x": 26,  "y": 0,  "power_kw": 880,  "group": "SB"},
+    {"name": "Main PS",      "kind": "main",    "x": -35, "y": -5, "power_kw": 2400, "group": "PS"},
+    {"name": "Main SB",      "kind": "main",    "x": -35, "y": 5,  "power_kw": 2400, "group": "SB"},
+    {"name": "Stern tunnel", "kind": "tunnel",  "x": -32, "y": 0,  "power_kw": 590,  "group": "PS"}
+  ]
+}
