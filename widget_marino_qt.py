@@ -15422,7 +15422,7 @@ class MapWindow(Frameless):
         self._paint_rose(p, cx, cy, Rc, hdg, k, placed)
         self._paint_dp(p, cx, cy, Rc, hdg, k, d)              # capacidad DP (si hay un barco DP)
         if getattr(self, "_dp", None) and not rg:
-            placed.append(QRectF(M.left(), M.top(), 380 * k, 150 * k))  # (su pastilla, arriba a la izquierda)
+            placed.append(QRectF(M.left(), M.top(), 300 * k, 115 * k))  # (su pastilla, arriba a la izquierda)
         # ---- referencias: estación de marea y punto DTN
         refs = []
         try:
@@ -16399,7 +16399,7 @@ class MapWindow(Frameless):
             p.drawLine(a_, b_)
             p.setPen(QPen(qc(col, 0.45 if cut else 0.9), 1.8 * k, Qt.DashLine if cut else Qt.SolidLine, Qt.RoundCap))
             p.drawLine(a_, b_)
-        p.setFont(font(TYPE["line"] * k * 1.05))              # rótulos de la escala (por popa-babor), con fondo
+        p.setFont(font(TYPE["line"] * k * 0.9))               # rótulos de la escala (por popa-babor), con fondo
         fm = QFontMetricsF(p.font())
         for frac in (0.5, 1.0):
             a = math.radians(225)
@@ -16428,7 +16428,7 @@ class MapWindow(Frameless):
         p.setPen(QPen(qc(col, 0.9), 1.8 * k))
         p.setBrush(Qt.NoBrush)
         p.drawEllipse(q, 12 * k, 12 * k)
-        p.setFont(font(TYPE["line"] * k * 1.25, True))
+        p.setFont(font(TYPE["line"] * k * 1.0, True))
         fm = QFontMetricsF(p.font())
         txt = f"{w[0]:.1f} kn"
         tw, th_ = fm.horizontalAdvance(txt) + 10 * k, fm.height() + 2 * k
@@ -16455,29 +16455,29 @@ class MapWindow(Frameless):
         l2 = case + ("  ·  estimated" if sd.get("estimated") else "")
         if sd.get("lim") is not None and sd.get("wind"):
             l2 += f"\nmax {sd['lim']:.0f} kn from {cardinal(sd['wind'][1])}"
-        f1, f2 = font(TYPE["value"] * k * 1.5, True), font(TYPE["line"] * k * 1.25)
+        f1, f2 = font(TYPE["value"] * k * 1.1, True), font(TYPE["line"] * k * 0.95)
         fm1, fm2 = QFontMetricsF(f1), QFontMetricsF(f2)
         lines2 = l2.split("\n")
-        wdt = max([fm1.horizontalAdvance(l1)] + [fm2.horizontalAdvance(x) for x in lines2]) + 30 * k
-        hgt = fm1.height() + fm2.height() * len(lines2) + 16 * k
+        wdt = max([fm1.horizontalAdvance(l1)] + [fm2.horizontalAdvance(x) for x in lines2]) + 24 * k
+        hgt = fm1.height() + fm2.height() * len(lines2) + 12 * k
         r = QRectF(M.left() + 10 * k, M.top() + 10 * k, wdt, hgt)
         self._dp_r = r
         p.save()
         p.setPen(Qt.NoPen)
         p.setBrush(qc(COL["shade"], 0.30))
-        p.drawRoundedRect(r.translated(1 * k, 1.6 * k), 11 * k, 11 * k)
-        p.setPen(QPen(qc(col, 0.95), 2.0 * k))
+        p.drawRoundedRect(r.translated(1 * k, 1.6 * k), 9 * k, 9 * k)
+        p.setPen(QPen(qc(col, 0.95), 1.6 * k))
         p.setBrush(qc(mix(COL["bg"], col, 0.10), 0.94))
-        p.drawRoundedRect(r, 11 * k, 11 * k)
+        p.drawRoundedRect(r, 9 * k, 9 * k)
         p.setFont(f1)
         p.setPen(qc(col))
-        y = r.top() + 8 * k
-        p.drawText(QRectF(r.left() + 15 * k, y, wdt, fm1.height()), Qt.AlignLeft | Qt.AlignVCenter, l1)
+        y = r.top() + 6 * k
+        p.drawText(QRectF(r.left() + 12 * k, y, wdt, fm1.height()), Qt.AlignLeft | Qt.AlignVCenter, l1)
         y += fm1.height()
         p.setFont(f2)
         p.setPen(qc(COL["fg"], 0.8))
         for x in lines2:
-            p.drawText(QRectF(r.left() + 15 * k, y, wdt, fm2.height()), Qt.AlignLeft | Qt.AlignVCenter, x)
+            p.drawText(QRectF(r.left() + 12 * k, y, wdt, fm2.height()), Qt.AlignLeft | Qt.AlignVCenter, x)
             y += fm2.height()
         p.restore()
 
