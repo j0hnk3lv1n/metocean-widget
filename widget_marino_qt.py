@@ -10937,6 +10937,12 @@ class DpDialog(Dialog):
                         with _dp_bg():
                             ei = dp_limits(vv, eo, "intact", step=15, iters=10)
                             ew = dp_limits(vv, eo, "wcf", step=15, iters=10) if dp_groups(vv) else []
+                            if ew and not any(x >= 1 for _, x in ew):     # (qué grupo deja al barco sin poder)
+                                for grp in dp_groups(vv):
+                                    vg = dict(vv, thrusters=[t for t in vv["thrusters"] if t.get("group") != grp])
+                                    if not dp_holds(vg, eo(0, 0.5), "intact"):
+                                        job["bad"] = grp
+                                        break
                         job["res"] = (ei, ew, None)
                     except Exception as ex:               # noqa: BLE001
                         job["res"] = ([], [], ex)
@@ -10964,6 +10970,13 @@ class DpDialog(Dialog):
         pol = self.polar
         pol.env_i, pol.env_w = ei, ew
         pol.note = f"cannot calculate: {ex}" if ex else "dashed: all thrusters · solid: worst failure · dots: the plot"
+        if not ex and ew and not any(v >= 1 for _, v in ew):
+            bad = job.get("bad")
+            say(self.msg, "After the worst failure" + (f" (losing {bad})" if bad else "") + " the vessel cannot hold "
+                "even without wind: there is no thruster left to push sideways at one end. Check the groups.",
+                COL["err"])
+        else:
+            say(self.msg, "")
         pol.update()
 
     def calibrate(self):
@@ -16370,6 +16383,13 @@ class MapWindow(Frameless):
         if not env:
             return
         w = sd.get("wind") or (0.0, 0.0)
+        if not any(v >= 1 for _, v in env):                    # no hay figura que dibujar: decir por qué
+            sd["msg"] = ((("After losing " + sd["group"]) if sd.get("group") else "After the worst failure")
+                         if sd["case"] == "wcf" else "With all thrusters") + \
+                ", the DP cannot hold\nthe position even without wind (current and waves)"
+            sd["msg_at"] = (cx, cy + Rc * 0.62)
+            sd["dot"] = None
+            return
         # escala FIJA mientras no cambie el viento (no depende del rumbo): así, al girar el barco, la figura se
         # compara de verdad (una figura más grande = más margen, no otro zoom). Lo que pase del borde, en raya.
         base = float((self.app.st.cfg.get("dp") or {}).get("scale", 60))     # (la de la ventana DP; 60 kn de
@@ -16416,9 +16436,29 @@ class MapWindow(Frameless):
         sd["dot"] = (pt(w[1], w[0]), w, col) if w[0] > 0 else None   # (el punto se pinta encima de todo)
 
     def _paint_dp_dot(self, p, k):
-        """El viento de ahora, en su sitio de la envolvente, ENCIMA de los pins (antes quedaba tapado), con su valor."""
+        """El viento de ahora, en su sitio de la envolvente, ENCIMA de los pins (antes quedaba tapado), con su valor;
+        o, si el DP no aguanta ni sin viento, el aviso que lo explica."""
         sd = getattr(self, "_dp", None)
-        if not sd or not sd.get("dot") or self.is_mini():
+        if not sd or self.is_mini():
+            return
+        if sd.get("msg"):
+            p.save()
+            col = self._dp_col(sd["level"])
+            p.setFont(font(TYPE["line"] * k * 0.95, True))
+            fm = QFontMetricsF(p.font())
+            lines = sd["msg"].split("\n")
+            tw = max(fm.horizontalAdvance(x) for x in lines) + 24 * k
+            th_ = fm.height() * len(lines) + 12 * k
+            x0, y0 = sd["msg_at"]
+            rr = QRectF(x0 - tw / 2, y0 - th_ / 2, tw, th_)
+            p.setPen(QPen(qc(col, 0.95), 1.6 * k))
+            p.setBrush(qc(mix(COL["bg"], col, 0.12), 0.95))
+            p.drawRoundedRect(rr, 9 * k, 9 * k)
+            p.setPen(qc(col))
+            p.drawText(rr, Qt.AlignCenter, sd["msg"])
+            p.restore()
+            return
+        if not sd.get("dot"):
             return
         q, w, col = sd["dot"]
         p.save()
@@ -16451,9 +16491,12 @@ class MapWindow(Frameless):
         col = self._dp_col(sd["level"])
         u = sd["u"]
         l1 = "DP  " + ("> 999 %" if u > 999 else f"{u:.0f} %")
-        case = "worst failure" if sd["case"] == "wcf" else "all thrusters"
+        case = (f"worst failure: {sd['group']} lost" if sd.get("group") else "worst failure") if sd["case"] == "wcf" \
+            else "all thrusters"
         l2 = case + ("  ·  estimated" if sd.get("estimated") else "")
-        if sd.get("lim") is not None and sd.get("wind"):
+        if sd.get("env") and not any(v >= 1 for _, v in sd["env"]):
+            l2 += "\ncannot hold even without wind"
+        elif sd.get("lim") is not None and sd.get("wind"):
             l2 += f"\nmax {sd['lim']:.0f} kn from {cardinal(sd['wind'][1])}"
         f1, f2 = font(TYPE["value"] * k * 1.1, True), font(TYPE["line"] * k * 0.95)
         fm1, fm2 = QFontMetricsF(f1), QFontMetricsF(f2)
