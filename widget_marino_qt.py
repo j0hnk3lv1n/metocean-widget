@@ -4480,7 +4480,12 @@ def dp_grow_env(env_now):
         e = {"wind": (v, d), "current": env_now.get("current"), "waves": list(rest)}
         if ws and w[0] >= 3:
             r = v / w[0]
-            e["waves"].append((ws[0] * r * r, max(2.0, ws[1] * r), (ws[2] - w[1] + d) % 360))
+            hs_s, tp_s, _ = dp_std_sea(v * DP_KN)            # (sin pasar del mar desarrollado de ese viento: con
+            hs = ws[0] * r * r                                 #  vientos muy fuertes Hs ∝ V² daría olas imposibles)
+            tp = max(2.0, ws[1] * r)
+            if v > w[0]:
+                hs, tp = min(hs, max(hs_s, ws[0])), min(tp, max(tp_s, ws[1]))
+            e["waves"].append((hs, tp, (ws[2] - w[1] + d) % 360))
         else:                                          # sin mar de viento conocido: el estándar para ese viento
             hs, tp, _ = dp_std_sea(v * DP_KN)
             if hs > 0:
@@ -16474,10 +16479,10 @@ class MapWindow(Frameless):
             if ref is None:
                 QTimer.singleShot(400, self.update)
                 ref = 60.0
-            base = next((n for n in (40, 60, 80, 100, 120) if n >= ref * 0.97), 120)
+            base = next((n for n in (40, 50, 60, 70, 80, 90, 100, 120) if n >= ref * 0.97), 120)
         else:
             base = float(choice)
-        S = next((n for n in (20, 30, 40, 60, 80, 100, 120) if n >= max(base, w[0] * 1.15)), 120)
+        S = next((n for n in (20, 30, 40, 50, 60, 70, 80, 90, 100, 120) if n >= max(base, w[0] * 1.15)), 120)
         r_max = Rc - 16 * k
         sd["scale"] = S
 
