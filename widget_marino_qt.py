@@ -4443,6 +4443,8 @@ def dp_limits(vessel, env_of, case="intact", step=10, vmax_kn=120.0, iters=14):
     entorno completo. Bisección en cada dirección (las olas no crecen como V², así que no vale el atajo lineal)."""
     out = []
     for d in range(0, 360, step):
+        if threading.current_thread() is not threading.main_thread():
+            time.sleep(0.004)                          # (en otro hilo: la interfaz sigue fluida)
         ok = lambda v: dp_holds(vessel, env_of(d, v), case)   # noqa: E731
         if not ok(0.0):
             out.append((d, 0.0)); continue
@@ -10622,6 +10624,8 @@ class DpDialog(Dialog):
         self._rt = QTimer(self)                          # (la vista se rehace un momento después de escribir)
         self._rt.setSingleShot(True)
         self._rt.timeout.connect(self.refresh)
+        self._poll = QTimer(self)                        # (recoge el cálculo del otro hilo)
+        self._poll.timeout.connect(self._poll_res)
         v = self.c.get("vessel") or {}
         self.add(self.label("DP capability", "title"))
         self.add(self.label("How much of the DP the forecast needs, on the rose and in the warnings. With the vessel's "
@@ -10907,27 +10911,47 @@ class DpDialog(Dialog):
         v = c["vessel"]
         pol = self.polar
         pol.plot_i, pol.plot_w = c["plot"]["intact"], c["plot"]["wcf"]
-        pol.env_i = pol.env_w = []
         pol.note = ""
+        if not self._ready(v):
+            pol.env_i = pol.env_w = []                    # (si no, las de antes se ven hasta que llegan las nuevas)
         if self._ready(v):
             try:
                 vv = dp_vessel_used(c)
                 eo = self.env_of(c["plot"])
-                QApplication.setOverrideCursor(Qt.WaitCursor)
-                try:
-                    pol.env_i = dp_limits(vv, eo, "intact", step=15, iters=10)
-                    pol.env_w = dp_limits(vv, eo, "wcf", step=15, iters=10) if dp_groups(vv) else []
-                finally:
-                    QApplication.restoreOverrideCursor()
                 est = dp_vessel_geometry(vv)["estimated"]
-                pol.note = "dashed: all thrusters · solid: worst failure · dots: the plot"
+                self._job = job = {"res": None}
+
+                def work():                               # (en otro hilo: escribir no se traba)
+                    try:
+                        ei = dp_limits(vv, eo, "intact", step=15, iters=10)
+                        ew = dp_limits(vv, eo, "wcf", step=15, iters=10) if dp_groups(vv) else []
+                        job["res"] = (ei, ew, None)
+                    except Exception as ex:               # noqa: BLE001
+                        job["res"] = ([], [], ex)
+                threading.Thread(target=work, daemon=True).start()
+                self._poll.start(120)
+                pol.note = "calculating…"
                 if not self.c.get("calibrated"):
                     self.cal_lab.setText(self._cal_text() + (f"\nEstimated from the type and size: "
                                          f"{', '.join(x.replace('_', ' ') for x in est)}." if est else ""))
+                pol.update()
+                return
             except Exception as ex:                       # noqa: BLE001
                 pol.note = f"cannot calculate: {ex}"
         else:
             pol.note = "Fill in length, beam, draft and the thrusters to calculate (or use the plot)."
+        pol.update()
+
+    def _poll_res(self):
+        job = getattr(self, "_job", None)
+        if job is None or job["res"] is None:
+            return
+        self._poll.stop()
+        self._job = None
+        ei, ew, ex = job["res"]
+        pol = self.polar
+        pol.env_i, pol.env_w = ei, ew
+        pol.note = f"cannot calculate: {ex}" if ex else "dashed: all thrusters · solid: worst failure · dots: the plot"
         pol.update()
 
     def calibrate(self):
@@ -13756,7 +13780,7 @@ def dp_env_async(key, vessel, env, case):
                     return
                 k_, v_, e_, c_ = job
                 try:
-                    rel = dp_limits(v_, dp_grow_env(e_), c_, step=10, iters=12)
+                    rel = dp_limits(v_, dp_grow_env(e_), c_, step=15, iters=11)
                 except Exception:                      # noqa: BLE001
                     rel = []
                 if len(_DP_ENV) > 300:
@@ -13772,6 +13796,14 @@ def dp_env_async(key, vessel, env, case):
 
 
 _DP_SER = {"rev": 0, "cache": {}, "want": None, "thread": None}
+
+
+def dp_wind_chart_update(app):
+    """Solo el gráfico del viento se repinta (su banda DP depende del rumbo): girar el barco no rehace la caja."""
+    for sec in getattr(app, "sections", lambda: [])():
+        ch = getattr(sec, "chart", None)
+        if ch is not None and getattr(ch, "kind", "") == "wind":
+            ch.update()
 
 
 def dp_heading(app):
@@ -13820,6 +13852,7 @@ def dp_series(st, d, hdg):
                         else:
                             u = dp_utilization(v_, env, case)[0]
                         out.append((t, u))
+                        time.sleep(0.002)                 # (la interfaz, primero)
                         if _DP_SER["want"] is not job:    # (ya se pide otra cosa: se deja esta)
                             break
                 except Exception:                      # noqa: BLE001
@@ -14527,7 +14560,7 @@ class MapWindow(Frameless):
         self.app.save()
         self.update()
         if dp_conf(self.app.st):                            # (la banda DP del viento depende del rumbo)
-            self.app.apply_limits()
+            dp_wind_chart_update(self.app)
 
     def edit_heading(self):
         """Escribir el rumbo a mano (empieza con el que se ve ahora)."""
@@ -14624,7 +14657,7 @@ class MapWindow(Frameless):
         if save:
             self.app.save()
             if dp_conf(self.app.st):
-                self.app.apply_limits()
+                dp_wind_chart_update(self.app)
         self.refresh()
         return True
 
