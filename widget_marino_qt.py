@@ -10732,12 +10732,14 @@ class DpDialog(Dialog):
         sr = QHBoxLayout()
         sr.addWidget(self.label("Scale on the rose"))
         self.scale = QComboBox()
-        for n in (40, 60, 80):
-            self.scale.addItem(f"{n} kn", n)
-        self.scale.setCurrentIndex((40, 60, 80).index(int(self.c.get("scale", 60))) if int(self.c.get("scale", 60))
-                                   in (40, 60, 80) else 1)
+        opts = ("auto", 20, 30, 40, 60, 80, 100, 120)
+        for n in opts:
+            self.scale.addItem("Auto (fits the vessel)" if n == "auto" else f"{n} kn", n)
+        cur = self.c.get("scale", "auto")
+        self.scale.setCurrentIndex(opts.index(cur) if cur in opts else 0)
         sr.addWidget(self.scale)
-        sr.addWidget(self.label("fixed, like a capability plot; it only grows if the wind goes past it", "hint"), 1)
+        sr.addWidget(self.label("the same for every heading, like a capability plot · also with the mouse wheel "
+                                "over the DP pill on the map", "hint"), 1)
         left.addLayout(sr)
         # ---- plot y vista
         right.addWidget(self.label("Capability plot (if the vessel has one)", "bold"))
@@ -11343,8 +11345,9 @@ plot cannot do.</p>
 <h3>On the map</h3>
 <p>The coloured line around the vessel is the <b>envelope</b>: the most wind the DP can take from each side, with this
 hour's current and swell, while the wind sea grows with the wind. The dot is the wind now (where it comes from and how
-strong; the rings give the scale: fixed at 60 kn, like a capability plot, or 40 / 80 kn in the DP window,
-and it only grows if the wind goes past it). Dot inside = the DP holds; outside = it does not. The pill at the top left gives the
+strong; the rings give the scale: by default the one that holds the vessel's whole capability plot, the same for
+every heading, or a fixed one chosen in the DP window or with the <b>mouse wheel over the DP pill</b>
+(double-click on the pill: back to Auto); it only grows if the wind goes past it). Dot inside = the DP holds; outside = it does not. The pill at the top left gives the
 <b>% of use</b> and the wind limit from the side the wind is coming from. It changes a lot with the heading.</p>
 <h3>On the wind chart</h3>
 <p>A thin band at the foot: each hour green, orange or red with the heading of now. Orange and red start at the % you
@@ -11741,8 +11744,9 @@ que una plot no puede hacer.</p>
 <h3>En el mapa</h3>
 <p>La línea de color alrededor del barco es la <b>envolvente</b>: el viento máximo que aguanta el DP por cada lado, con
 la corriente y el swell de esta hora, mientras el mar de viento crece con el viento. El punto es el viento de ahora (de
-dónde viene y cuánto; los anillos dan la escala: fija en 60 kn, como una capability plot, o 40 / 80 kn en la ventana DP,
-y solo crece si el viento la pasa). Punto dentro = el DP llega; fuera = no. La pastilla de arriba a la
+dónde viene y cuánto; los anillos dan la escala: de serie, la que abarca toda la capability plot del barco, la misma con
+cualquier rumbo, o una fija elegida en la ventana DP o con la <b>rueda del ratón sobre la pastilla DP</b>
+(doble clic en la pastilla: otra vez Auto); solo crece si el viento la pasa). Punto dentro = el DP llega; fuera = no. La pastilla de arriba a la
 izquierda da el <b>% de uso</b> y el viento límite por el lado de donde viene el viento. Cambia mucho con el rumbo.</p>
 <h3>En el gráfico del viento</h3>
 <p>Una banda fina al pie: cada hora en verde, naranja o rojo con el rumbo de ahora. El naranja y el rojo empiezan en el
@@ -13845,6 +13849,36 @@ def dp_env_async(key, vessel, env, case):
 _DP_SER = {"rev": 0, "cache": {}, "want": None, "thread": None}
 
 
+_DP_REF = {}
+
+
+def dp_ref_max(c):
+    """El viento límite más alto de la capability plot del barco (la escrita, o la calculada en condiciones
+    estándar, en otro hilo): fija la escala «Auto» de la rosa, igual para todos los rumbos y horas.
+    None mientras se calcula."""
+    case = c.get("case", "wcf")
+    if c.get("mode") == "plot":
+        vals = [float(x) for _, x in (c.get("plot") or {}).get(case) or []]
+        return max(vals) if vals else 60.0
+    key = json.dumps([c.get("vessel"), c.get("calibrated"), case], sort_keys=True)
+    if key in _DP_REF:
+        return _DP_REF[key]
+    if _DP_REF.get("_busy") != key:
+        _DP_REF["_busy"] = key
+        v = dp_vessel_used(c)
+
+        def work():
+            try:
+                with _dp_bg():
+                    lim = dp_limits(v, dp_std_env(), case, step=15, iters=9)
+                _DP_REF[key] = max([x for _, x in lim] + [20.0])
+            except Exception:                          # noqa: BLE001
+                _DP_REF[key] = 60.0
+            _DP_REF.pop("_busy", None)
+        threading.Thread(target=work, daemon=True).start()
+    return None
+
+
 def dp_wind_chart_update(app):
     """Solo el gráfico del viento se repinta (su banda DP depende del rumbo): girar el barco no rehace la caja."""
     for sec in getattr(app, "sections", lambda: [])():
@@ -14660,6 +14694,8 @@ class MapWindow(Frameless):
     def wheelEvent(self, e):
         """Rueda: adelante / atrás en el pronóstico, 1 h por golpe (Shift: 1 día), como en la caja; el
         valor, la rosa y la caja siguen esa hora. Ctrl + rueda: acercar / alejar el mapa."""
+        if self._dp_zoom(e):
+            return
         if not (e.modifiers() & Qt.ControlModifier):       # fluido: 20 min por golpe de rueda (el
             raw = e.angleDelta().y() or e.angleDelta().x()  #  touchpad, continuo); Shift: 6 h por golpe
             if raw:
@@ -14678,6 +14714,13 @@ class MapWindow(Frameless):
 
     def mouseDoubleClickEvent(self, e):
         self._mv_press = None                               # (el doble clic no arrastra la ventana)
+        r = getattr(self, "_dp_r", None)
+        if r is not None and r.contains(e.position()) and (self.app.st.cfg.get("dp") or {}).get("on"):
+            self.app.st.cfg["dp"]["scale"] = "auto"         # doble clic en la pastilla DP: escala Auto
+            self.app.save()
+            QToolTip.showText(QCursor.pos(), "DP scale: Auto (fits the vessel)", self)
+            self.update()
+            return
         rg = getattr(self, "_rgeom", None)
         if self.round_on() and rg is not None and (
                 self.is_mini() or getattr(self, "_pre_full", None) is not None
@@ -14687,6 +14730,35 @@ class MapWindow(Frameless):
         self.app.st.cfg["map_km"] = MAP_KM_DEFAULT
         self._land_cache = (None, None)
         self.update()
+
+    DP_SCALES = (20, 30, 40, 60, 80, 100, 120)
+
+    def _dp_zoom(self, e):
+        """Rueda sobre la pastilla DP: acercar / alejar la escala de la envolvente (20…120 kn). Se queda fija
+        hasta que se vuelva a cambiar; doble clic en la pastilla: Auto otra vez."""
+        r = getattr(self, "_dp_r", None)
+        sd = getattr(self, "_dp", None)
+        if r is None or not sd or not r.contains(e.position()):
+            return False
+        d = e.angleDelta().y() or e.angleDelta().x()
+        if not d:
+            return True
+        cur = float(sd.get("scale") or 60)
+        sc = self.DP_SCALES
+        if d > 0:                                           # hacia arriba: acercar (escala más pequeña)
+            new = max([n for n in sc if n < cur - 0.5] or [sc[0]])
+        else:
+            new = min([n for n in sc if n > cur + 0.5] or [sc[-1]])
+        w = (sd.get("wind") or (0.0, 0.0))[0]
+        if w * 1.15 > new:                                  # (no más cerca que el viento: el punto se saldría)
+            new = next((n for n in sc if n >= w * 1.15), sc[-1])
+        self.app.st.cfg.setdefault("dp", {})["scale"] = new
+        self.app.save()
+        QToolTip.showText(QCursor.pos(), f"DP scale: {new} kn" + (f" (no closer: the wind is {w:.0f} kn)"
+                          if d > 0 and abs(new - cur) < 0.5 else "") + " · double-click: Auto", self)
+        self.update()
+        e.accept()
+        return True
 
     def _hdg_at(self, pos):
         """Rumbo (°) que señala el punto `pos` visto desde el barco; None fuera de la rosa o sin modo manual."""
@@ -16392,8 +16464,20 @@ class MapWindow(Frameless):
             return
         # escala FIJA mientras no cambie el viento (no depende del rumbo): así, al girar el barco, la figura se
         # compara de verdad (una figura más grande = más margen, no otro zoom). Lo que pase del borde, en raya.
-        base = float((self.app.st.cfg.get("dp") or {}).get("scale", 60))     # (la de la ventana DP; 60 kn de
-        S = next((n for n in (40, 60, 80, 100, 120) if n >= max(base, w[0] * 1.15)), 120)   #  serie, como una plot)
+        # escala: «Auto» = la que abarca la capability plot del barco (como una plot oficial: la figura entera y
+        # siempre la misma para ese barco y ese caso, gire como gire); o la fija que se elija en la ventana DP.
+        # Solo crece si el viento la pasa.
+        dpc = self.app.st.cfg.get("dp") or {}
+        choice = dpc.get("scale", "auto")
+        if choice == "auto":
+            ref = dp_ref_max(dpc)
+            if ref is None:
+                QTimer.singleShot(400, self.update)
+                ref = 60.0
+            base = next((n for n in (40, 60, 80, 100, 120) if n >= ref * 0.97), 120)
+        else:
+            base = float(choice)
+        S = next((n for n in (20, 30, 40, 60, 80, 100, 120) if n >= max(base, w[0] * 1.15)), 120)
         r_max = Rc - 16 * k
         sd["scale"] = S
 
@@ -16406,18 +16490,27 @@ class MapWindow(Frameless):
             p.setPen(QPen(qc(COL["fg"], 0.12), 1.0 * k, Qt.DashLine))
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(QPointF(cx, cy), r_max * frac, r_max * frac)
-        pts = [pt(a, v) for a, v in env]
+        dense = []                                            # (dirección, viento, ¿cortado?) con el tramo
+        n = len(env)                                          #  cortado seguido por el anillo, grado a grado
+        for i in range(n):
+            (a0, v0), (a1, v1) = env[i], env[(i + 1) % n]
+            span = (a1 - a0) % 360 or 360
+            dense.append((a0, v0, v0 > S))
+            if v0 > S and v1 > S:
+                for j in range(3, int(span), 3):
+                    dense.append(((a0 + j) % 360, S, True))
+        pts = [pt(a, v) for a, v, _ in dense]
         poly = QPolygonF(pts)
         p.setPen(Qt.NoPen)
         p.setBrush(qc(col, 0.08))
         p.drawPolygon(poly)
-        n = len(env)
-        for i in range(n):                                    # el borde: entero donde es el límite de verdad,
-            a_, b_ = pts[i], pts[(i + 1) % n]                 #  en raya donde la escala lo corta
-            cut = env[i][1] > S or env[(i + 1) % n][1] > S
+        m = len(dense)
+        for i in range(m):                                    # el borde: entero donde es el límite de verdad,
+            a_, b_ = pts[i], pts[(i + 1) % m]                 #  en raya donde la escala lo corta
+            cut = dense[i][2] or dense[(i + 1) % m][2]
             p.setPen(QPen(qc(COL["bg"], 0.55), 4.0 * k, Qt.SolidLine, Qt.RoundCap))
             p.drawLine(a_, b_)
-            p.setPen(QPen(qc(col, 0.45 if cut else 0.9), 1.8 * k, Qt.DashLine if cut else Qt.SolidLine, Qt.RoundCap))
+            p.setPen(QPen(qc(col, 0.4 if cut else 0.9), 1.8 * k, Qt.DashLine if cut else Qt.SolidLine, Qt.RoundCap))
             p.drawLine(a_, b_)
         p.setFont(font(TYPE["line"] * k * 0.9))               # rótulos de la escala (por popa-babor), con fondo
         fm = QFontMetricsF(p.font())
