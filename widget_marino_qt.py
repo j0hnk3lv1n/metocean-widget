@@ -10729,6 +10729,16 @@ class DpDialog(Dialog):
         left.addLayout(ar)
         left.addWidget(self.label("% = how much of the thrust it takes to hold the position (100 % = at the limit).",
                                   "hint"))
+        sr = QHBoxLayout()
+        sr.addWidget(self.label("Scale on the rose"))
+        self.scale = QComboBox()
+        for n in (40, 60, 80):
+            self.scale.addItem(f"{n} kn", n)
+        self.scale.setCurrentIndex((40, 60, 80).index(int(self.c.get("scale", 60))) if int(self.c.get("scale", 60))
+                                   in (40, 60, 80) else 1)
+        sr.addWidget(self.scale)
+        sr.addWidget(self.label("fixed, like a capability plot; it only grows if the wind goes past it", "hint"), 1)
+        left.addLayout(sr)
         # ---- plot y vista
         right.addWidget(self.label("Capability plot (if the vessel has one)", "bold"))
         mr = QHBoxLayout()
@@ -10880,7 +10890,8 @@ class DpDialog(Dialog):
         out.update({"on": self.on.isChecked(), "vessel": v, "plot": plot,
                     "mode": "plot" if self.use_plot.isChecked() else "model",
                     "case": "wcf" if self.case_w.isChecked() else "intact",
-                    "warn": num(self.warn.text(), "orange") or 50.0, "alarm": num(self.alarm.text(), "red") or 80.0})
+                    "warn": num(self.warn.text(), "orange") or 50.0, "alarm": num(self.alarm.text(), "red") or 80.0,
+                    "scale": self.scale.currentData()})
         return out
 
     # ------------------------------------------------------------------ vista
@@ -11319,7 +11330,8 @@ plot cannot do.</p>
 <h3>On the map</h3>
 <p>The coloured line around the vessel is the <b>envelope</b>: the most wind the DP can take from each side, with this
 hour's current and swell, while the wind sea grows with the wind. The dot is the wind now (where it comes from and how
-strong; the rings give the scale). Dot inside = the DP holds; outside = it does not. The pill at the top left gives the
+strong; the rings give the scale: fixed at 60 kn, like a capability plot, or 40 / 80 kn in the DP window,
+and it only grows if the wind goes past it). Dot inside = the DP holds; outside = it does not. The pill at the top left gives the
 <b>% of use</b> and the wind limit from the side the wind is coming from. It changes a lot with the heading.</p>
 <h3>On the wind chart</h3>
 <p>A thin band at the foot: each hour green, orange or red with the heading of now. Orange and red start at the % you
@@ -11716,7 +11728,8 @@ que una plot no puede hacer.</p>
 <h3>En el mapa</h3>
 <p>La línea de color alrededor del barco es la <b>envolvente</b>: el viento máximo que aguanta el DP por cada lado, con
 la corriente y el swell de esta hora, mientras el mar de viento crece con el viento. El punto es el viento de ahora (de
-dónde viene y cuánto; los anillos dan la escala). Punto dentro = el DP llega; fuera = no. La pastilla de arriba a la
+dónde viene y cuánto; los anillos dan la escala: fija en 60 kn, como una capability plot, o 40 / 80 kn en la ventana DP,
+y solo crece si el viento la pasa). Punto dentro = el DP llega; fuera = no. La pastilla de arriba a la
 izquierda da el <b>% de uso</b> y el viento límite por el lado de donde viene el viento. Cambia mucho con el rumbo.</p>
 <h3>En el gráfico del viento</h3>
 <p>Una banda fina al pie: cada hora en verde, naranja o rojo con el rumbo de ahora. El naranja y el rojo empiezan en el
@@ -16359,7 +16372,8 @@ class MapWindow(Frameless):
         w = sd.get("wind") or (0.0, 0.0)
         # escala FIJA mientras no cambie el viento (no depende del rumbo): así, al girar el barco, la figura se
         # compara de verdad (una figura más grande = más margen, no otro zoom). Lo que pase del borde, en raya.
-        S = next((n for n in (40, 60, 80, 100, 120) if n >= max(40.0, w[0] * 1.4)), 120)
+        base = float((self.app.st.cfg.get("dp") or {}).get("scale", 60))     # (la de la ventana DP; 60 kn de
+        S = next((n for n in (40, 60, 80, 100, 120) if n >= max(base, w[0] * 1.15)), 120)   #  serie, como una plot)
         r_max = Rc - 16 * k
         sd["scale"] = S
 
