@@ -4357,21 +4357,38 @@ def dp_groups(vessel):
     return sorted({th.get("group") for th in vessel.get("thrusters", []) if th.get("group") is not None}, key=str)
 
 
+def dp_scenarios(vessel, case="intact"):
+    """LA lista de escenarios, la misma para el %, la envolvente, «¿aguanta?», la banda y la ventana DP:
+    con todos los propulsores [nada perdido], o tras la peor falla [cada grupo perdido, uno a uno].
+    Sin grupos no se puede saber qué falla: se calcula con todos y se dice (incompleto = True)."""
+    if case != "wcf":
+        return [frozenset()], False
+    grs = dp_groups(vessel)
+    return ([frozenset([grp]) for grp in grs], False) if grs else ([frozenset()], True)
+
+
+def dp_ungrouped(vessel):
+    """Propulsores sin grupo cuando otros sí lo tienen: en la peor falla se dan por buenos siempre."""
+    ths = vessel.get("thrusters", [])
+    if not dp_groups(vessel):
+        return []
+    return [th.get("name", "?") for th in ths if th.get("group") in (None, "")]
+
+
 def dp_utilization(vessel, env, case="intact"):
-    """% de uso del DP con el modelo. case: "intact" o "wcf" (peor falla de un grupo). → (uso %, detalle)"""
+    """% de uso del DP con el modelo (0…, nunca negativo; inf = no aguanta ni con todo). case: "intact" o "wcf"
+    (peor falla de un grupo). → (uso %, detalle: load, worst_group, wcf_incomplete)"""
     g = dp_vessel_geometry(vessel)
     load = dp_env_load(g, env)
     ths = vessel.get("thrusters", [])
-    if case == "intact":
-        s, _ = dp_max_scale(ths, load)
-        return (0.0 if s == float("inf") else (100.0 / s if s > 0 else float("inf"))), {"load": load}
-    worst, wg = -1.0, None
-    for grp in dp_groups(vessel):
-        s, _ = dp_max_scale(ths, load, frozenset([grp]))
+    scen, incomplete = dp_scenarios(vessel, case)
+    worst, wg = None, None
+    for failed in scen:
+        s, _ = dp_max_scale(ths, load, failed)
         u = 0.0 if s == float("inf") else (100.0 / s if s > 0 else float("inf"))
-        if u > worst:
-            worst, wg = u, grp
-    return worst, {"load": load, "worst_group": wg}
+        if worst is None or u > worst:
+            worst, wg = u, (next(iter(failed)) if failed else None)
+    return max(0.0, worst), {"load": load, "worst_group": wg, "wcf_incomplete": incomplete}
 
 
 def dp_envelope(vessel, env_fixed=None, case="intact", step=10, vmax_kn=120.0, follow=False):
@@ -4382,7 +4399,7 @@ def dp_envelope(vessel, env_fixed=None, case="intact", step=10, vmax_kn=120.0, f
     e = dict(env_fixed or {}); e.pop("wind", None)
     base = dp_env_load(g, e)
     ths = vessel.get("thrusters", [])
-    cases = [frozenset()] if case == "intact" else [frozenset([grp]) for grp in dp_groups(vessel)] or [frozenset()]
+    cases = dp_scenarios(vessel, case)[0]
     out = []
     for d in range(0, 360, step):
         if follow:                                     # (corriente y olas giran con el viento, como en una plot)
@@ -4424,7 +4441,7 @@ def dp_holds(vessel, env, case="intact"):
     if abs(load[0]) + abs(load[1]) + abs(load[2]) / 50 < 1e-9:
         return True
     ths = vessel.get("thrusters", [])
-    fails = [frozenset()] if case == "intact" else [frozenset([grp]) for grp in dp_groups(vessel)] or [frozenset()]
+    fails = dp_scenarios(vessel, case)[0]
     for failed in fails:
         rud = [th for th in ths if th.get("kind") == "main" and th.get("rudder") and th.get("group") not in failed]
         ok = False
@@ -6202,6 +6219,7 @@ class Chart(QWidget):
             return
         c = self.st.cfg.get("dp") or {}
         warn, alarm = float(c.get("warn", 50)), float(c.get("alarm", 80))
+        unchecked = c.get("mode", "model") == "model" and dp_scenarios(c.get("vessel") or {}, c.get("case", "wcf"))[1]
         h = 4 * k
         y = B - h
         runs = []                         # tramos seguidos del mismo color (sin costuras): cada valor, hasta la mitad
@@ -6211,6 +6229,8 @@ class Chart(QWidget):
             if b_ - a_ > 4 * 3600:                            # (un hueco de datos: no se rellena)
                 a_, b_ = max(a_, t_ - 1800), min(b_, t_ + 1800)
             lv = "alarm" if u >= alarm else "warn" if u >= warn else "ok"
+            if unchecked and lv == "ok":                      # (sin grupos: la peor falla no está comprobada)
+                lv = "warn"
             if runs and runs[-1][0] == lv and abs(a_ - runs[-1][2]) < 1:
                 runs[-1][2] = b_
             else:
@@ -10967,6 +10987,21 @@ class DpDialog(Dialog):
             pol.note = "Fill in length, beam, draft and the thrusters to calculate (or use the plot)."
         pol.update()
 
+    def _group_warning(self):
+        """Avisos de los grupos de redundancia (sin ellos la peor falla no se puede calcular)."""
+        c = self.collect()
+        v = c["vessel"]
+        if not v.get("thrusters"):
+            return ""
+        if not dp_groups(v):
+            return ("No redundancy groups: the worst failure cannot be calculated, so it is shown with all thrusters "
+                    "(in orange). Write in «Group» the thrusters lost together (e.g. PS / SB, or the switchboard).")
+        un = dp_ungrouped(v)
+        if un:
+            return (f"Without a group: {', '.join(un)}. In the worst failure they are taken as never failing — "
+                    "give them their group if that is not so.")
+        return ""
+
     def _poll_res(self):
         job = getattr(self, "_job", None)
         if job is None or job["res"] is None:
@@ -10977,7 +11012,10 @@ class DpDialog(Dialog):
         pol = self.polar
         pol.env_i, pol.env_w = ei, ew
         pol.note = f"cannot calculate: {ex}" if ex else "dashed: all thrusters · solid: worst failure · dots: the plot"
-        if not ex and ew and not any(v >= 1 for _, v in ew):
+        gw = self._group_warning()
+        if gw:
+            say(self.msg, gw, "#ff8c42")
+        elif not ex and ew and not any(v >= 1 for _, v in ew):
             bad = job.get("bad")
             say(self.msg, "After the worst failure" + (f" (losing {bad})" if bad else "") + " the vessel cannot hold "
                 "even without wind: there is no thruster left to push sideways at one end. Check the groups.",
@@ -11357,7 +11395,8 @@ every heading, or a fixed one chosen in the DP window or with the <b>mouse wheel
 <h3>On the wind chart</h3>
 <p>A thin band at the foot: each hour green, orange or red with the heading of now. Orange and red start at the % you
 set (50 % and 80 % to begin with), for the case you choose: <b>after the worst failure</b> (what matters on DP2 and
-DP3) or with all thrusters.</p>
+DP3) or with all thrusters. Without redundancy groups the worst failure cannot be worked out: it is then shown
+with all thrusters and never below orange, and the DP window says so.</p>
 <h3>What it is not</h3>
 <p>A planning aid made from forecast models. It does not replace the vessel's own capability analysis, its DP
 system's online consequence analysis or the DPO's judgement. Gusts, current at depth and thruster wear are not in it.</p>
@@ -11756,7 +11795,8 @@ izquierda da el <b>% de uso</b> y el viento límite por el lado de donde viene e
 <h3>En el gráfico del viento</h3>
 <p>Una banda fina al pie: cada hora en verde, naranja o rojo con el rumbo de ahora. El naranja y el rojo empiezan en el
 % que pongas (50 % y 80 % para empezar), para el caso que elijas: <b>tras la peor falla</b> (lo que cuenta en DP2 y
-DP3) o con todos los propulsores.</p>
+DP3) o con todos los propulsores. Sin grupos de redundancia no se puede saber cuál es la peor falla: entonces se
+muestra con todos los propulsores y nunca por debajo del naranja, y la ventana DP lo avisa.</p>
 <h3>Lo que no es</h3>
 <p>Una ayuda para planificar hecha con modelos de pronóstico. No sustituye al análisis de capacidad del barco, al
 análisis de consecuencias en línea de su sistema DP ni al criterio del DPO. No incluye rachas, corriente en
@@ -13778,6 +13818,7 @@ def dp_state(st, d, t, hdg):
         v = dp_vessel_used(c)
         out["u"], det = dp_utilization(v, env, case)
         out["group"] = det.get("worst_group")
+        out["wcf_incomplete"] = det.get("wcf_incomplete")
         rel = dp_env_async(key, v, env, case)
         out["pending"] = _DP_JOB["want"] is not None and _DP_JOB["want"][0] == key
     out["env"] = [((dd + hdg) % 360, vmax) for dd, vmax in rel] if rel else []
@@ -13786,10 +13827,14 @@ def dp_state(st, d, t, hdg):
         u = out["u"]
         out["level"] = ("alarm" if u >= float(c.get("alarm", 80)) else "warn" if u >= float(c.get("warn", 50))
                         else "ok")
+        if out.get("wcf_incomplete") and out["level"] == "ok":
+            out["level"] = "warn"                         # (sin grupos: la peor falla no está comprobada)
         out["estimated"] = mode == "model" and not c.get("calibrated")
         return out
     u = out["u"]
     out["level"] = ("alarm" if u >= float(c.get("alarm", 80)) else "warn" if u >= float(c.get("warn", 50)) else "ok")
+    if out.get("wcf_incomplete") and out["level"] == "ok":
+        out["level"] = "warn"                             # (sin grupos: la peor falla no está comprobada)
     out["estimated"] = mode == "model" and not c.get("calibrated")
     _DP_MEMO[key] = out
     return out
@@ -16589,8 +16634,11 @@ class MapWindow(Frameless):
         col = self._dp_col(sd["level"])
         u = sd["u"]
         l1 = "DP  " + ("> 999 %" if u > 999 else f"{u:.0f} %")
-        case = (f"worst failure: {sd['group']} lost" if sd.get("group") else "worst failure") if sd["case"] == "wcf" \
-            else "all thrusters"
+        if sd["case"] == "wcf" and sd.get("wcf_incomplete"):
+            case = "worst failure NOT SET (no groups):\nshown with all thrusters"
+        else:
+            case = (f"worst failure: {sd['group']} lost" if sd.get("group") else "worst failure") \
+                if sd["case"] == "wcf" else "all thrusters"
         l2 = case + ("  ·  estimated" if sd.get("estimated") else "")
         if sd.get("env") and not any(v >= 1 for _, v in sd["env"]):
             l2 += "\ncannot hold even without wind"
