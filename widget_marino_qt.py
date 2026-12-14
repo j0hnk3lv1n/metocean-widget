@@ -15409,7 +15409,7 @@ class MapWindow(Frameless):
         self._paint_rose(p, cx, cy, Rc, hdg, k, placed)
         self._paint_dp(p, cx, cy, Rc, hdg, k, d)              # capacidad DP (si hay un barco DP)
         if getattr(self, "_dp", None) and not rg:
-            placed.append(QRectF(M.left(), M.top(), 190 * k, 70 * k))   # (su pastilla, arriba a la izquierda)
+            placed.append(QRectF(M.left(), M.top(), 230 * k, 84 * k))   # (su pastilla, arriba a la izquierda)
         # ---- referencias: estación de marea y punto DTN
         refs = []
         try:
@@ -15447,6 +15447,7 @@ class MapWindow(Frameless):
             p.drawEllipse(QPointF(cx, cy), 3.2 * k, 3.2 * k)
         self._paint_forces(p, M, cx, cy, R, VL, forces, k, placed)
         if not rg:
+            self._paint_dp_dot(p, k)
             self._paint_dp_chip(p, M, k)
         if rg:
             p.setClipPath(clip_top)                          # (rumbo, NOW y GPS van en el bisel)
@@ -16356,10 +16357,9 @@ class MapWindow(Frameless):
         if not env:
             return
         w = sd.get("wind") or (0.0, 0.0)
-        # escala: la que deja ver bien el viento de ahora y la envolvente cerca de él (lo que pase, al borde)
-        lim_w = sd.get("lim") or 0.0
-        top = max(w[0] * 1.6, min(lim_w * 1.25, 120.0), 20.0)
-        S = next((n for n in (20, 30, 40, 50, 60, 80, 100, 120) if n >= min(top, 120)), 120)
+        # escala FIJA mientras no cambie el viento (no depende del rumbo): así, al girar el barco, la figura se
+        # compara de verdad (una figura más grande = más margen, no otro zoom). Lo que pase del borde, en raya.
+        S = next((n for n in (40, 60, 80, 100, 120) if n >= max(40.0, w[0] * 1.4)), 120)
         r_max = Rc - 16 * k
         sd["scale"] = S
 
@@ -16369,32 +16369,62 @@ class MapWindow(Frameless):
 
         p.save()
         for frac in (0.5, 1.0):                               # dos anillos de escala, muy suaves
-            p.setPen(QPen(qc(COL["fg"], 0.10), 1.0 * k, Qt.DashLine))
+            p.setPen(QPen(qc(COL["fg"], 0.12), 1.0 * k, Qt.DashLine))
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(QPointF(cx, cy), r_max * frac, r_max * frac)
-        poly = QPolygonF([pt(a, v) for a, v in env])
+        pts = [pt(a, v) for a, v in env]
+        poly = QPolygonF(pts)
         p.setPen(Qt.NoPen)
         p.setBrush(qc(col, 0.08))
         p.drawPolygon(poly)
-        p.setPen(QPen(qc(COL["bg"], 0.55), 4.0 * k, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.setBrush(Qt.NoBrush)
-        p.drawPolygon(poly)
-        p.setPen(QPen(qc(col, 0.85), 1.8 * k, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawPolygon(poly)
-        p.setFont(font(TYPE["chart"] * k * 0.72))             # rótulos de la escala (por el lado de popa-babor)
-        p.setPen(qc(COL["dim"]))
+        n = len(env)
+        for i in range(n):                                    # el borde: entero donde es el límite de verdad,
+            a_, b_ = pts[i], pts[(i + 1) % n]                 #  en raya donde la escala lo corta
+            cut = env[i][1] > S or env[(i + 1) % n][1] > S
+            p.setPen(QPen(qc(COL["bg"], 0.55), 4.0 * k, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(a_, b_)
+            p.setPen(QPen(qc(col, 0.45 if cut else 0.9), 1.8 * k, Qt.DashLine if cut else Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(a_, b_)
+        p.setFont(font(TYPE["chart"] * k * 0.9))              # rótulos de la escala (por popa-babor), con fondo
+        fm = QFontMetricsF(p.font())
         for frac in (0.5, 1.0):
             a = math.radians(225)
             q = QPointF(cx + math.sin(a) * r_max * frac, cy - math.cos(a) * r_max * frac)
-            p.drawText(QRectF(q.x() - 30 * k, q.y() - 7 * k, 60 * k, 14 * k), Qt.AlignCenter, f"{S * frac:g} kn")
-        if w[0] > 0:                                          # el viento de ahora: un punto en su sitio
-            q = pt(w[1], w[0])
-            p.setPen(QPen(qc(COL["bg"]), 2.2 * k))
-            p.setBrush(qc(col))
-            p.drawEllipse(q, 4.6 * k, 4.6 * k)
-            p.setPen(QPen(qc(col, 0.9), 1.2 * k))
-            p.setBrush(Qt.NoBrush)
-            p.drawEllipse(q, 7.5 * k, 7.5 * k)
+            txt = f"{S * frac:g} kn"
+            tw = fm.horizontalAdvance(txt) + 8 * k
+            rr = QRectF(q.x() - tw / 2, q.y() - fm.height() / 2, tw, fm.height())
+            p.setPen(Qt.NoPen)
+            p.setBrush(qc(COL["bg"], 0.75))
+            p.drawRoundedRect(rr, 4 * k, 4 * k)
+            p.setPen(qc(COL["fg"], 0.75))
+            p.drawText(rr, Qt.AlignCenter, txt)
+        p.restore()
+        sd["dot"] = (pt(w[1], w[0]), w, col) if w[0] > 0 else None   # (el punto se pinta encima de todo)
+
+    def _paint_dp_dot(self, p, k):
+        """El viento de ahora, en su sitio de la envolvente, ENCIMA de los pins (antes quedaba tapado), con su valor."""
+        sd = getattr(self, "_dp", None)
+        if not sd or not sd.get("dot") or self.is_mini():
+            return
+        q, w, col = sd["dot"]
+        p.save()
+        p.setPen(QPen(qc(COL["bg"]), 2.6 * k))
+        p.setBrush(qc(col))
+        p.drawEllipse(q, 6.5 * k, 6.5 * k)
+        p.setPen(QPen(qc(col, 0.9), 1.5 * k))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(q, 10.5 * k, 10.5 * k)
+        p.setFont(font(TYPE["chart"] * k * 0.95, True))
+        fm = QFontMetricsF(p.font())
+        txt = f"{w[0]:.1f} kn"
+        tw, th_ = fm.horizontalAdvance(txt) + 10 * k, fm.height() + 2 * k
+        a = math.radians(w[1] + 90)                           # (al lado del punto, de costado a su radio)
+        rr = QRectF(q.x() + math.sin(a) * 18 * k - tw / 2, q.y() - math.cos(a) * 18 * k - th_ / 2, tw, th_)
+        p.setPen(QPen(qc(col, 0.9), 1.0 * k))
+        p.setBrush(qc(COL["bg"], 0.88))
+        p.drawRoundedRect(rr, th_ / 2, th_ / 2)
+        p.setPen(qc(col))
+        p.drawText(rr, Qt.AlignCenter, txt)
         p.restore()
 
     def _paint_dp_chip(self, p, M, k):
@@ -16410,7 +16440,7 @@ class MapWindow(Frameless):
         l2 = case + ("  ·  estimated" if sd.get("estimated") else "")
         if sd.get("lim") is not None and sd.get("wind"):
             l2 += f"\nmax {sd['lim']:.0f} kn from {cardinal(sd['wind'][1])}"
-        f1, f2 = font(TYPE["title"] * k * 0.95, True), font(TYPE["chart"] * k * 0.82)
+        f1, f2 = font(TYPE["title"] * k * 1.05, True), font(TYPE["chart"] * k * 1.0)
         fm1, fm2 = QFontMetricsF(f1), QFontMetricsF(f2)
         lines2 = l2.split("\n")
         wdt = max([fm1.horizontalAdvance(l1)] + [fm2.horizontalAdvance(x) for x in lines2]) + 22 * k
@@ -16430,7 +16460,7 @@ class MapWindow(Frameless):
         p.drawText(QRectF(r.left() + 11 * k, y, wdt, fm1.height()), Qt.AlignLeft | Qt.AlignVCenter, l1)
         y += fm1.height()
         p.setFont(f2)
-        p.setPen(qc(COL["dim"]))
+        p.setPen(qc(COL["fg"], 0.8))
         for x in lines2:
             p.drawText(QRectF(r.left() + 11 * k, y, wdt, fm2.height()), Qt.AlignLeft | Qt.AlignVCenter, x)
             y += fm2.height()
