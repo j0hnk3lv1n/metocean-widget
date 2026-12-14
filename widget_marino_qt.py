@@ -5867,7 +5867,8 @@ class Chart(QWidget):
             return
         t0, t1 = self._win(d["now"])
         dpr = self.devicePixelRatioF()
-        key = (W, H, round(k, 4), round(t0), round(t1), id(d), self.st.rev, dpr)
+        key = (W, H, round(k, 4), round(t0), round(t1), id(d), self.st.rev, dpr,
+               (_DP_SER["rev"], round(dp_heading(self.app) or -1)) if self.kind == "wind" else None)
         now_ = time.perf_counter()
         ck = self._ckey
         if (self._cache is not None and ck is not None and key != ck and key[3:] == ck[3:]   # solo cambió el
@@ -6182,6 +6183,37 @@ class Chart(QWidget):
         p.setBrush(qc(COL["hi"]))
         p.drawEllipse(QPointF(x, y), 2.9 * k, 2.9 * k)
 
+    def _paint_dp_band(self, p, d, t0, t1, L, R, B, k, X):
+        """Banda DP al pie del gráfico del viento: cada hora, verde (el DP sobra), naranja o rojo según el % de
+        uso con el rumbo de ahora. Solo si hay un barco DP."""
+        hdg = dp_heading(self.app)
+        ser = dp_series(self.st, d, hdg)
+        if ser is None:                                       # (se está calculando: se mira otra vez enseguida)
+            QTimer.singleShot(400, self.update)
+            return
+        if not ser:
+            return
+        c = self.st.cfg.get("dp") or {}
+        warn, alarm = float(c.get("warn", 50)), float(c.get("alarm", 80))
+        h = 4 * k
+        y = B - h
+        runs = []                                             # tramos seguidos del mismo color (sin costuras)
+        for ta, u in ser:
+            lv = "alarm" if u >= alarm else "warn" if u >= warn else "ok"
+            if runs and runs[-1][0] == lv and ta - runs[-1][2] <= 3700:
+                runs[-1][2] = ta
+            else:
+                runs.append([lv, ta, ta])
+        for lv, ta, tb in runs:
+            if tb + 1800 < t0 or ta - 1800 > t1:
+                continue
+            col = COL["ok"] if lv == "ok" else DP_LEVEL_COL[lv]
+            xa, xb = X(max(ta - 1800, t0)), X(min(tb + 1800, t1))
+            p.fillRect(QRectF(xa, y, max(1.0, xb - xa), h), qc(col, 0.35 if lv == "ok" else 0.9))
+        p.setFont(font(TYPE["chart"] * k * 0.62, True))
+        p.setPen(qc(COL["dim"]))
+        p.drawText(QRectF(R - 32 * k, y - 11 * k, 30 * k, 10 * k), Qt.AlignRight | Qt.AlignBottom, "DP")
+
     def _paint_series(self, p, d, W, H, k):
         self._geo = None
         spec = chart_spec(self.kind, d, self.st)
@@ -6230,6 +6262,8 @@ class Chart(QWidget):
             p.setPen(pen)
             p.drawLine(QPointF(0, y), QPointF(W, y))
         self._xlabels(p, t0, t1, off, L, R, B, k, X)
+        if self.kind == "wind":
+            self._paint_dp_band(p, d, t0, t1, L, R, B, k, X)
 
         # área y curva principal; secundarias discontinuas
         stp = max(300, (t1 - t0) / max(1, R - L) * 1.5)        # ~1 punto cada 1,5 px
@@ -10924,6 +10958,7 @@ class DpDialog(Dialog):
         _DP_MEMO.clear()
         if self.app.map_win is not None:
             self.app.map_win.update()
+        self.app.apply_limits()                         # (la banda DP del gráfico del viento)
         if close:
             self.close()
         return True
@@ -11234,6 +11269,36 @@ It can be switched off in Menu ▸ Tide.</p>
 <p>Weather. Strong wind and low pressure can push the real level 10–50 cm above (or below) the
 prediction for a while — this is called <b>storm surge</b>. Low pressure of 10 hPa raises the
 sea about 10 cm.</p>
+"""),
+("DP capability", """
+<h2>DP capability</h2>
+<p>For vessels on dynamic positioning: how much of the thrust the forecast takes to hold the position.
+Set it up in <b>menu ▸ Warnings ▸ DP capability…</b> (it is kept with the project).</p>
+<h3>Two ways</h3>
+<ul>
+<li><b>With the vessel's capability plot</b>: type the wind limit for each direction (all thrusters and after the
+worst failure) and choose <b>Use the plot</b>. The use is (wind ÷ limit)². It is only right when the current and the
+waves are like the ones the plot was made for (they are written on it).</li>
+<li><b>Without documents</b>: length, beam, draft and the thrusters (position, power, the group lost together in the
+worst failure, rudder). The widget adds up the wind (Blendermann coefficients for the vessel type), the current and the
+drift of each sea (swell and wind sea apart), and shares the thrust out between the thrusters. Without a plot to fit
+it to, it is <b>estimated</b>: areas, coefficients and thrust per kW are typical values, not your vessel's.</li>
+</ul>
+<p>With both, <b>Fit the calculation to the plot</b> adjusts the thrust until the calculation gives the plot; from then
+on the widget calculates with the real forecast (wind, swell, wind sea and current, each from its own side), which a
+plot cannot do.</p>
+<h3>On the map</h3>
+<p>The coloured line around the vessel is the <b>envelope</b>: the most wind the DP can take from each side, with this
+hour's current and swell, while the wind sea grows with the wind. The dot is the wind now (where it comes from and how
+strong; the rings give the scale). Dot inside = the DP holds; outside = it does not. The pill at the top left gives the
+<b>% of use</b> and the wind limit from the side the wind is coming from. It changes a lot with the heading.</p>
+<h3>On the wind chart</h3>
+<p>A thin band at the foot: each hour green, orange or red with the heading of now. Orange and red start at the % you
+set (50 % and 80 % to begin with), for the case you choose: <b>after the worst failure</b> (what matters on DP2 and
+DP3) or with all thrusters.</p>
+<h3>What it is not</h3>
+<p>A planning aid made from forecast models. It does not replace the vessel's own capability analysis, its DP
+system's online consequence analysis or the DPO's judgement. Gusts, current at depth and thruster wear are not in it.</p>
 """),
 ("Mouse & keyboard tricks", """
 <h2>Mouse &amp; keyboard tricks</h2>
@@ -11601,6 +11666,37 @@ en buena parte. Con el GPS siguiendo al barco, se recalcula al moverte. Se ve co
 <p>El tiempo. Viento fuerte y presión baja pueden subir (o bajar) el nivel real 10–50 cm
 respecto a la predicción durante un rato: es la <b>marea meteorológica</b> (storm surge).
 Una bajada de 10 hPa sube el mar unos 10 cm.</p>
+"""),
+("Capacidad DP", """
+<h2>Capacidad DP</h2>
+<p>Para barcos en posicionamiento dinámico: cuánto del empuje hace falta, con el pronóstico, para mantener la posición.
+Se configura en <b>menú ▸ Warnings ▸ DP capability…</b> (se guarda con el proyecto).</p>
+<h3>Dos formas</h3>
+<ul>
+<li><b>Con la capability plot del barco</b>: se escribe el viento límite de cada dirección (todos los propulsores y
+tras la peor falla) y se elige <b>Use the plot</b>. El uso es (viento ÷ límite)². Solo vale cuando la corriente y las
+olas se parecen a las de la plot (vienen escritas en ella).</li>
+<li><b>Sin documentación</b>: eslora, manga, calado y los propulsores (posición, potencia, el grupo que se pierde junto
+en la peor falla, timón). El widget suma el viento (coeficientes de Blendermann según el tipo de barco), la corriente y
+la deriva de cada mar (swell y mar de viento por separado), y reparte el empuje entre los propulsores. Sin una plot con
+que ajustarlo es <b>estimado</b>: áreas, coeficientes y empuje por kW son valores típicos, no los de tu barco.</li>
+</ul>
+<p>Con las dos cosas, <b>Fit the calculation to the plot</b> ajusta el empuje hasta que el cálculo da la plot; desde
+entonces el widget calcula con el pronóstico real (viento, swell, mar de viento y corriente, cada uno por su lado), cosa
+que una plot no puede hacer.</p>
+<h3>En el mapa</h3>
+<p>La línea de color alrededor del barco es la <b>envolvente</b>: el viento máximo que aguanta el DP por cada lado, con
+la corriente y el swell de esta hora, mientras el mar de viento crece con el viento. El punto es el viento de ahora (de
+dónde viene y cuánto; los anillos dan la escala). Punto dentro = el DP llega; fuera = no. La pastilla de arriba a la
+izquierda da el <b>% de uso</b> y el viento límite por el lado de donde viene el viento. Cambia mucho con el rumbo.</p>
+<h3>En el gráfico del viento</h3>
+<p>Una banda fina al pie: cada hora en verde, naranja o rojo con el rumbo de ahora. El naranja y el rojo empiezan en el
+% que pongas (50 % y 80 % para empezar), para el caso que elijas: <b>tras la peor falla</b> (lo que cuenta en DP2 y
+DP3) o con todos los propulsores.</p>
+<h3>Lo que no es</h3>
+<p>Una ayuda para planificar hecha con modelos de pronóstico. No sustituye al análisis de capacidad del barco, al
+análisis de consecuencias en línea de su sistema DP ni al criterio del DPO. No incluye rachas, corriente en
+profundidad ni desgaste de los propulsores.</p>
 """),
 ("Ratón y teclado: trucos", """
 <h2>Ratón y teclado: trucos</h2>
@@ -13670,6 +13766,71 @@ def dp_env_async(key, vessel, env, case):
     return _DP_JOB["last"]
 
 
+
+_DP_SER = {"rev": 0, "cache": {}, "want": None, "thread": None}
+
+
+def dp_heading(app):
+    """El rumbo con el que se calcula el DP: el del mapa (NMEA, GPS o manual); sin mapa, el manual."""
+    mw = getattr(app, "map_win", None)
+    if mw is not None:
+        try:
+            return mw.heading()[0]
+        except Exception:                                # noqa: BLE001
+            pass
+    c = app.st.cfg
+    man = c.get("map_hdg_manual")
+    return float(man) % 360 if man is not None and c.get("map_hdg_mode", "manual") == "manual" else None
+
+
+def dp_series(st, d, hdg):
+    """Uso del DP hora a hora (con este rumbo) para la banda de los gráficos: [(t, %), …]; None mientras se
+    calcula (en otro hilo); [] si no hay barco DP o rumbo."""
+    c = dp_conf(st)
+    if c is None or hdg is None or not d or not d.get("wind_series"):
+        return []
+    key = (id(d), round(hdg), json.dumps(c, sort_keys=True))
+    cache = _DP_SER["cache"]
+    if key in cache:
+        return cache[key]
+    _DP_SER["want"] = (key, d, hdg, json.loads(json.dumps(c)))
+    th = _DP_SER["thread"]
+    if th is None or not th.is_alive():
+        def work():
+            while True:
+                job = _DP_SER["want"]
+                if job is None:
+                    return
+                k_, d_, h_, c_ = job
+                out = []
+                try:
+                    v_ = dp_vessel_used(c_)
+                    case = c_.get("case", "wcf")
+                    for t in sorted({r[0] for r in d_["wind_series"]}):
+                        env, _ = dp_env_at(d_, t, h_)
+                        w = env.get("wind")
+                        if w is None:
+                            continue
+                        if c_.get("mode") == "plot":
+                            u = dp_plot_utilization(c_["plot"][case], w[0], w[1])
+                        else:
+                            u = dp_utilization(v_, env, case)[0]
+                        out.append((t, u))
+                        if _DP_SER["want"] is not job:    # (ya se pide otra cosa: se deja esta)
+                            break
+                except Exception:                      # noqa: BLE001
+                    out = []
+                if _DP_SER["want"] is job:
+                    if len(cache) > 20:
+                        cache.clear()
+                    cache[k_] = out
+                    _DP_SER["rev"] += 1
+                    _DP_SER["want"] = None
+                    return
+        _DP_SER["thread"] = threading.Thread(target=work, daemon=True)
+        _DP_SER["thread"].start()
+    return None
+
 def dp_vessel_used(c):
     """El barco tal como se calcula: con el factor de calibración (si se ajustó con la plot)."""
     v = c.get("vessel") or {}
@@ -14361,6 +14522,8 @@ class MapWindow(Frameless):
             c["map_hdg_mode"] = "manual"
         self.app.save()
         self.update()
+        if dp_conf(self.app.st):                            # (la banda DP del viento depende del rumbo)
+            self.app.apply_limits()
 
     def edit_heading(self):
         """Escribir el rumbo a mano (empieza con el que se ve ahora)."""
@@ -14456,6 +14619,8 @@ class MapWindow(Frameless):
             self.hdg_edit.setText(f"{c['map_hdg_manual']:.0f}")
         if save:
             self.app.save()
+            if dp_conf(self.app.st):
+                self.app.apply_limits()
         self.refresh()
         return True
 
