@@ -6197,18 +6197,22 @@ class Chart(QWidget):
         warn, alarm = float(c.get("warn", 50)), float(c.get("alarm", 80))
         h = 4 * k
         y = B - h
-        runs = []                                             # tramos seguidos del mismo color (sin costuras)
-        for ta, u in ser:
+        runs = []                         # tramos seguidos del mismo color (sin costuras): cada valor, hasta la mitad
+        for i, (t_, u) in enumerate(ser):  #  de camino a sus vecinos (aunque estén a más o menos de 1 h)
+            a_ = (ser[i - 1][0] + t_) / 2 if i else t_ - 1800
+            b_ = (ser[i + 1][0] + t_) / 2 if i + 1 < len(ser) else t_ + 1800
+            if b_ - a_ > 4 * 3600:                            # (un hueco de datos: no se rellena)
+                a_, b_ = max(a_, t_ - 1800), min(b_, t_ + 1800)
             lv = "alarm" if u >= alarm else "warn" if u >= warn else "ok"
-            if runs and runs[-1][0] == lv and ta - runs[-1][2] <= 3700:
-                runs[-1][2] = ta
+            if runs and runs[-1][0] == lv and abs(a_ - runs[-1][2]) < 1:
+                runs[-1][2] = b_
             else:
-                runs.append([lv, ta, ta])
+                runs.append([lv, a_, b_])
         for lv, ta, tb in runs:
-            if tb + 1800 < t0 or ta - 1800 > t1:
+            if tb < t0 or ta > t1:
                 continue
             col = COL["ok"] if lv == "ok" else DP_LEVEL_COL[lv]
-            xa, xb = X(max(ta - 1800, t0)), X(min(tb + 1800, t1))
+            xa, xb = X(max(ta, t0)), X(min(tb, t1))
             p.fillRect(QRectF(xa, y, max(1.0, xb - xa), h), qc(col, 0.35 if lv == "ok" else 0.9))
         p.setFont(font(TYPE["chart"] * k * 0.62, True))
         p.setPen(qc(COL["dim"]))
