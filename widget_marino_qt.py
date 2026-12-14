@@ -4585,24 +4585,31 @@ def dp_std_env(cur_kn=None):
 
 def dp_grow_env(env_now):
     """env_of para la rosa: el pronóstico de esta hora, pero el mar de viento crece y gira con el viento
-    (Hs ∝ V², Tp ∝ V, como un mar de viento desarrollado); el swell y la corriente se quedan como están."""
+    (Hs ∝ V², Tp ∝ V, sin pasar del mar desarrollado de ese viento); el swell y la corriente se quedan como están.
+    Si solo hay ola total (puede ser casi todo swell), se queda fija y se le suma solo el mar de viento EXTRA que
+    daría el viento más fuerte; igual con calma o sin mar de viento conocido. Con el viento de ahora, la envolvente
+    usa exactamente el entorno de ahora (el mismo que da el % de la pastilla)."""
     w = env_now.get("wind") or (0.0, 0.0)
     ws, rest = env_now.get("windsea"), [x for x in env_now.get("waves") or () if x is not env_now.get("windsea")]
+    total_only = bool(env_now.get("_total_only"))
+    hs_w = dp_std_sea(w[0] * DP_KN)[0]
 
     def env_of(d, v):
         e = {"wind": (v, d), "current": env_now.get("current"), "waves": list(rest)}
-        if ws and w[0] >= 3:
+        hs_s, tp_s, _ = dp_std_sea(v * DP_KN)
+        if ws and w[0] >= 3 and not total_only:          # un mar de viento conocido: crece / mengua con el viento
             r = v / w[0]
-            hs_s, tp_s, _ = dp_std_sea(v * DP_KN)            # (sin pasar del mar desarrollado de ese viento: con
-            hs = ws[0] * r * r                                 #  vientos muy fuertes Hs ∝ V² daría olas imposibles)
+            hs = ws[0] * r * r
             tp = max(2.0, ws[1] * r)
             if v > w[0]:
                 hs, tp = min(hs, max(hs_s, ws[0])), min(tp, max(tp_s, ws[1]))
             e["waves"].append((hs, tp, (ws[2] - w[1] + d) % 360))
-        else:                                          # sin mar de viento conocido: el estándar para ese viento
-            hs, tp, _ = dp_std_sea(v * DP_KN)
-            if hs > 0:
-                e["waves"].append((hs, tp, d))
+        else:                                            # ola total, calma o sin mar de viento: lo que hay se queda
+            if ws:                                       #  como está y se suma solo lo que el viento v añade sobre el
+                e["waves"].append(ws)                    #  de ahora (con v = el viento de ahora, el mismo entorno)
+            extra = math.sqrt(max(0.0, hs_s * hs_s - hs_w * hs_w))
+            if extra >= 0.05:
+                e["waves"].append((extra, tp_s, d))
         return e
     return env_of
 
@@ -13969,25 +13976,40 @@ def dp_env_at(d, t, hdg):
             env["current"] = (v, (dr + 180 - hdg) % 360)
     ser = d.get("wave_series") or []
     waves = []
-    if ser:
-        for ih, ip, idr in ((6, 8, 7), (4, 9, 5)):                    # swell y mar de viento, cada uno con su dirección
-            hs = at([(r[0], r[ih]) for r in ser if len(r) > ih and r[ih] is not None], t)
-            tp = at([(r[0], r[ip]) for r in ser if len(r) > ip and r[ip] is not None], t)
-            dr = dir_interp([(r[0], r[idr]) for r in ser if len(r) > idr and r[idr] is not None], t)
-            if hs is not None and tp is not None and dr is not None and hs >= 0.05:
-                waves.append((hs, tp, (dr - hdg) % 360))
-                if ih == 4:
-                    env["windsea"] = waves[-1]                # (el que crece con el viento en la envolvente)
-        if not waves:                                                 # sin partes: el total
-            hs = at([(r[0], r[1]) for r in ser if r[1] is not None], t)
-            tp = at([(r[0], r[3]) for r in ser if r[3] is not None], t)
-            dr = dir_interp([(r[0], r[2]) for r in ser if r[2] is not None], t)
-            if hs is not None and tp is not None and dr is not None:
-                waves.append((hs, tp, (dr - hdg) % 360))
-                env["windsea"] = waves[-1]                    # (la total ya lleva el mar de viento: es ella la que
-                env["_total_only"] = True                     #  crece con el viento; no se añade otro encima)
+
+    def comp(ih, ip, idr):                             # una mar a la hora t: (Hs, Tp, de dónde) o None si falta algo
+        hs = at([(r[0], r[ih]) for r in ser if len(r) > ih and r[ih] is not None], t)
+        tp = at([(r[0], r[ip]) for r in ser if len(r) > ip and r[ip] is not None], t)
+        dr = dir_interp([(r[0], r[idr]) for r in ser if len(r) > idr and r[idr] is not None], t)
+        return None if None in (hs, tp, dr) else (max(0.0, hs), tp, (dr - hdg) % 360)
+    sw, ws, tot = (comp(6, 8, 7), comp(4, 9, 5), comp(1, 3, 2)) if ser else (None, None, None)
+    waves_ok = True
+    if sw is None and ws is None:                      # sin partes: la total, que ya lleva el mar de viento. En la
+        if tot is not None:                            #  envolvente se queda fija (puede ser casi todo swell)
+            if tot[0] >= 0.05:
+                waves.append(tot)
+                env["windsea"] = tot
+            env["_total_only"] = True
+        else:
+            waves_ok = False
+    else:
+        if (sw is None or ws is None) and tot is not None:   # falta una parte: lo que la total tiene de más
+            have = sw or ws
+            hs_m = math.sqrt(max(0.0, tot[0] ** 2 - have[0] ** 2))
+            if sw is None:
+                sw = (hs_m, tot[1], tot[2])
+            else:
+                ws = (hs_m, tot[1], tot[2])
+            env["_derived"] = True
+        if sw is None or ws is None:                   # (y sin total con que completarla: carga incompleta)
+            waves_ok = False
+        if sw is not None and sw[0] >= 0.05:
+            waves.append(sw)
+        if ws is not None and ws[0] >= 0.05:
+            waves.append(ws)
+            env["windsea"] = ws                        # (el que crece con el viento en la envolvente)
     env["waves"] = waves
-    miss = [k for k, ok in (("wind", "wind" in env), ("current", "current" in env), ("waves", bool(ser)))
+    miss = [k for k, ok in (("wind", "wind" in env), ("current", "current" in env), ("waves", waves_ok))
             if not ok]
     env["_missing"] = miss
     return env, ab
@@ -14264,11 +14286,15 @@ def dp_alert_check(app):
         hours = 6.0
     now = time.time()
     warn, alarm, _ = dp_thresholds(c)
-    worst = None                                         # (nivel, hora, %, faltan datos)
-    for t, u, inc in ser:
+    case = c.get("case", "wcf")
+    unchecked = c.get("mode", "model") == "model" and dp_scenarios(c.get("vessel") or {}, case)[1]
+    worst = None                                         # (nivel, hora, %, faltan datos) — la misma regla que la banda:
+    for t, u, inc in ser:                                #  sin grupos o con datos que faltan, nunca verde
         if t < now - 1800 or t > now + hours * 3600:
             continue
         lv = "alarm" if u >= alarm else "warn" if u >= warn else "ok"
+        if (unchecked or inc) and lv == "ok":
+            lv = "warn"
         if worst is None or _DP_RANK[lv] > _DP_RANK[worst[0]]:
             worst = (lv, t, u, inc)
     if worst is None:
@@ -14283,11 +14309,17 @@ def dp_alert_check(app):
     if moved:
         prev = (where, "ok")
     if _DP_RANK[lv] > _DP_RANK[prev[1]]:
-        case = "worst failure" if c.get("case", "wcf") == "wcf" else "all thrusters"
+        cs = "worst failure" if case == "wcf" else "all thrusters"
         word = "RED" if lv == "alarm" else "ORANGE"
         pct = "cannot hold" if u == float("inf") else f"{u:.0f} %"
         when = "now" if t <= now + 1800 else f"from {local(t, d['off'])}"
-        msg = f"DP {word} {when}: {pct} ({case}, heading {hdg:.0f}°)" + (" · load incomplete" if inc else "")
+        why = []
+        if inc:
+            miss = [m for m in dp_env_at(d, t, hdg)[0].get("_missing", []) if m != "wind"]
+            why.append("no " + " / ".join(miss) + " data, load incomplete" if miss else "load incomplete")
+        if unchecked:
+            why.append("worst failure unknown: no redundancy groups")
+        msg = f"DP {word} {when}: {pct} ({cs}, heading {hdg:.0f}°)" + "".join(f" · {w_}" for w_ in why)
         dp_notify(app, msg, DP_LEVEL_COL[lv])
     app._dp_alert = (prev[0], lv)
 
@@ -21728,6 +21760,7 @@ class App(AppWindow, AppData, AppView, AppMenu, AppObs, AppDtn, AppUdp):
         self.bus.call.connect(self._call)
         self._cursor_fix = CursorFix(self)
         qapp.installEventFilter(self._cursor_fix)
+        self._dp_alert = None                            # (último nivel avisado)
         self._dp_alert_t = QTimer(interval=60000, timeout=lambda: dp_alert_tick(self))    # (avisos DP: cada minuto)
         self._dp_alert_t.start()
         self.gps, self.gps_listener, self.gps_err = None, None, ""
