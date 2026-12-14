@@ -4226,13 +4226,9 @@ def _dp_simplex_max(c, rows, tol=1e-9):
         basis[r] = col
 
     def run(cost, allowed):
+        # costes reducidos (una fila más, que se actualiza en cada pivote: nada de recalcularla entera)
+        red = [cost[j] - sum(cost[basis[i]] * T[i][j] for i in range(m)) for j in range(W)]
         while True:
-            # costes reducidos: cost_j - Σ cost_B · T[i][j]
-            red = []
-            for j in range(W):
-                if j not in allowed:
-                    red.append(0.0); continue
-                red.append(cost[j] - sum(cost[basis[i]] * T[i][j] for i in range(m)))
             col = next((j for j in range(W) if j in allowed and red[j] > tol), None)
             if col is None:
                 return True
@@ -4245,6 +4241,9 @@ def _dp_simplex_max(c, rows, tol=1e-9):
             if r is None:
                 return False                           # no acotado
             pivot(r, col)
+            f = red[col]
+            pr = T[r]
+            red = [red[j] - f * pr[j] for j in range(W)]
 
     allowed = set(range(W))
     if arts:
@@ -4397,6 +4396,97 @@ def dp_envelope(vessel, env_fixed=None, case="intact", step=10, vmax_kn=120.0, f
     return out
 
 
+# Entorno estándar de DNV-ST-0111 (nivel 1): para cada Beaufort, viento medio 10 min a 10 m (m/s), Hs (m), Tp (s) y
+# corriente (m/s). Olas y corriente llegan con el viento: con esto las plots salen alargadas como las oficiales
+# (la deriva de las olas de través, ∝ Hs²·eslora, crece mucho más deprisa que la de proa).
+DP_STD = [(0.0, 0.0, 3.5, 0.0), (1.5, 0.1, 3.5, 0.25), (3.4, 0.4, 4.5, 0.50), (5.4, 0.8, 5.5, 0.75),
+          (7.9, 1.3, 6.5, 0.75), (10.7, 2.1, 7.5, 0.75), (13.8, 3.1, 8.5, 0.75), (17.1, 4.2, 9.0, 0.75),
+          (20.7, 5.7, 10.0, 0.75), (24.4, 7.4, 10.5, 0.75), (28.4, 9.5, 11.5, 0.75), (32.6, 12.1, 12.0, 0.75)]
+
+
+def dp_std_sea(v_ms):
+    """(Hs m, Tp s, corriente m/s) del entorno estándar para un viento de v_ms (interpolado; más allá, el último)."""
+    t = DP_STD
+    if v_ms >= t[-1][0]:
+        return t[-1][1] * (v_ms / t[-1][0]) ** 2, t[-1][2], t[-1][3]
+    for a, b in zip(t, t[1:]):
+        if v_ms <= b[0]:
+            f = (v_ms - a[0]) / (b[0] - a[0])
+            return a[1] + f * (b[1] - a[1]), a[2] + f * (b[2] - a[2]), a[3] + f * (b[3] - a[3])
+    return t[-1][1:]
+
+
+def dp_holds(vessel, env, case="intact"):
+    """¿Aguanta el DP? Como dp_utilization(...) < 100 %, pero más rápido: para en cuanto un modo de los timones
+    llega (con todos) o en cuanto un grupo perdido no llega (peor falla)."""
+    g = dp_vessel_geometry(vessel)
+    load = dp_env_load(g, env)
+    if abs(load[0]) + abs(load[1]) + abs(load[2]) / 50 < 1e-9:
+        return True
+    ths = vessel.get("thrusters", [])
+    fails = [frozenset()] if case == "intact" else [frozenset([grp]) for grp in dp_groups(vessel)] or [frozenset()]
+    for failed in fails:
+        rud = [th for th in ths if th.get("kind") == "main" and th.get("rudder") and th.get("group") not in failed]
+        ok = False
+        for mask in sorted(range(1 << len(rud)), key=lambda m_: -bin(m_).count("1")):   # (con timones primero)
+            on = {id(th): bool(mask >> i & 1) for i, th in enumerate(rud)}
+            if _dp_max_extra(ths, (0.0, 0.0, 0.0), load, failed, on)[0] > 1.0:
+                ok = True
+                break
+        if not ok:
+            return False
+    return True
+
+
+def dp_limits(vessel, env_of, case="intact", step=10, vmax_kn=120.0, iters=14):
+    """Viento máximo (kn) por dirección cuando el resto del entorno depende del viento: env_of(dirección, nudos) da el
+    entorno completo. Bisección en cada dirección (las olas no crecen como V², así que no vale el atajo lineal)."""
+    out = []
+    for d in range(0, 360, step):
+        ok = lambda v: dp_holds(vessel, env_of(d, v), case)   # noqa: E731
+        if not ok(0.0):
+            out.append((d, 0.0)); continue
+        if ok(vmax_kn):
+            out.append((d, vmax_kn)); continue
+        a, b = 0.0, vmax_kn
+        for _ in range(iters):
+            m = (a + b) / 2
+            if ok(m):
+                a = m
+            else:
+                b = m
+        out.append((d, round(a, 1)))
+    return out
+
+
+def dp_std_env(cur_kn=None):
+    """env_of para dp_limits: el entorno estándar (olas y corriente con el viento). cur_kn: otra corriente fija."""
+    def env_of(d, v):
+        hs, tp, cur = dp_std_sea(v * DP_KN)
+        c = cur / DP_KN if cur_kn is None else cur_kn
+        return {"wind": (v, d), "current": (c, d), "waves": [(hs, tp, d)] if hs > 0 else []}
+    return env_of
+
+
+def dp_grow_env(env_now):
+    """env_of para la rosa: el pronóstico de esta hora, pero el mar de viento crece y gira con el viento
+    (Hs ∝ V², Tp ∝ V, como un mar de viento desarrollado); el swell y la corriente se quedan como están."""
+    w = env_now.get("wind") or (0.0, 0.0)
+    ws, rest = env_now.get("windsea"), [x for x in env_now.get("waves") or () if x is not env_now.get("windsea")]
+
+    def env_of(d, v):
+        e = {"wind": (v, d), "current": env_now.get("current"), "waves": list(rest)}
+        if ws and w[0] >= 3:
+            r = v / w[0]
+            e["waves"].append((ws[0] * r * r, max(2.0, ws[1] * r), (ws[2] - w[1] + d) % 360))
+        else:                                          # sin mar de viento conocido: el estándar para ese viento
+            hs, tp, _ = dp_std_sea(v * DP_KN)
+            if hs > 0:
+                e["waves"].append((hs, tp, d))
+        return e
+    return env_of
+
+
 # ------------------------------------------------------------------------------------------------- modo «plot»
 def dp_plot_limit(plot, frm):
     """Viento límite (kn) de la plot para una dirección, interpolando (la tabla da la vuelta a 360°)."""
@@ -4418,35 +4508,33 @@ def dp_plot_utilization(plot, wind_kn, frm):
 
 
 # ---------------------------------------------------------------------------------------------------- calibración
-def dp_calibrate(vessel, plot, env_assumed=None, case="intact"):
-    """Un factor sobre el empuje de todos los propulsores para que el modelo reproduzca la plot del barco (mínimos
-    cuadrados en el viento límite). Devuelve (factor, error medio kn). No cambia el perfil: el factor se guarda aparte."""
+def dp_calibrate(vessel, plot, env_of, case="intact"):
+    """Un factor sobre el empuje de todos los propulsores para que el cálculo reproduzca la plot del barco (mínimos
+    cuadrados en el viento límite, con las condiciones de la plot: env_of). → (factor, diferencia media kn)."""
+    pts = [(int(d) % 360, float(lim)) for d, lim in plot]
+
     def err(f):
         v = json.loads(json.dumps(vessel))
         for th in v["thrusters"]:
             th["efficiency"] = th.get("efficiency", 1.0) * f
-        env = dict(dp_envelope(v, env_assumed, case, step=30, follow=True))
-        e = [(env[int(d) % 360] - lim) for d, lim in plot if int(d) % 30 == 0 and int(d) % 360 in env]
-        return sum(x * x for x in e) / max(1, len(e)), (sum(abs(x) for x in e) / max(1, len(e)))
+        lims = dict(dp_limits(v, env_of, case, step=15, iters=11))
+        e = [lims[d] - lim for d, lim in pts if d in lims]
+        return sum(x * x for x in e) / max(1, len(e)), sum(abs(x) for x in e) / max(1, len(e))
+    gr = (math.sqrt(5) - 1) / 2                        # sección áurea (cada paso, un cálculo nuevo)
     lo, hi = 0.3, 3.0
-    for _ in range(30):                                # sección áurea
-        m1, m2 = lo + (hi - lo) * 0.382, lo + (hi - lo) * 0.618
-        if err(m1)[0] < err(m2)[0]:
-            hi = m2
+    m1, m2 = hi - gr * (hi - lo), lo + gr * (hi - lo)
+    e1, e2 = err(m1)[0], err(m2)[0]
+    for _ in range(14):
+        if e1 < e2:
+            hi, m2, e2 = m2, m1, e1
+            m1 = hi - gr * (hi - lo)
+            e1 = err(m1)[0]
         else:
-            lo = m1
+            lo, m1, e1 = m1, m2, e2
+            m2 = lo + gr * (hi - lo)
+            e2 = err(m2)[0]
     f = (lo + hi) / 2
     return round(f, 3), round(err(f)[1], 1)
-
-# ====================================================================== ui_base.py ===
-import html
-import math
-import os
-import queue
-import sys
-import threading
-import time
-import webbrowser
 
 
 from PySide6.QtCore import (Qt, QTimer, QPointF, QRectF, QRect, QPoint, QSize, Signal, QObject,
@@ -10627,12 +10715,22 @@ class DpDialog(Dialog):
         self.pl.setMinimumHeight(220)
         right.addWidget(self.pl, 1)
         cr = QHBoxLayout()
-        cr.addWidget(self.label("Current in the plot"))
+        cr.addWidget(self.label("Conditions"))
+        self.cond = QComboBox()
+        for k_, lab in (("std", "Standard: waves and current grow with the wind"), ("cur", "Wind and a fixed current"),
+                        ("wind", "Wind only")):
+            self.cond.addItem(lab, k_)
+        self.cond.setCurrentIndex(("std", "cur", "wind").index(plot.get("cond", "std")))
+        self.cond.setToolTip("The conditions the plot was made for (they are written on it). Standard = DNV-ST-0111:\n"
+                             "for each Beaufort, its waves (Hs, Tp) and 0.75 m/s of current, all from the wind's side.")
+        cr.addWidget(self.cond, 1)
         self.pcur = QLineEdit("" if plot.get("current_kn") is None else f"{float(plot['current_kn']):g}")
-        self.pcur.setFixedWidth(46)
+        self.pcur.setFixedWidth(42)
         self.pcur.setAlignment(Qt.AlignRight)
+        self.pcur.setPlaceholderText("kn")
         cr.addWidget(self.pcur)
-        cr.addWidget(self.label("kn", "hint"))
+        right.addLayout(cr)
+        cr = QHBoxLayout()
         cr.addStretch(1)
         self.cal_b = QPushButton("Fit the calculation to the plot")
         self.cal_b.setCursor(Qt.PointingHandCursor)
@@ -10650,6 +10748,7 @@ class DpDialog(Dialog):
         self.pl.itemChanged.connect(lambda *_: self.refresh_soon())
         for e in list(self.dims.values()) + [self.pcur]:
             e.textEdited.connect(lambda *_: self.refresh_soon())
+        self.cond.currentIndexChanged.connect(lambda *_: self.refresh_soon())
         self.type.currentIndexChanged.connect(lambda *_: self.refresh_soon())
         self.resize(1080, 700)
         self.refresh()
@@ -10734,6 +10833,7 @@ class DpDialog(Dialog):
         cur = num(self.pcur.text(), "plot current")
         if cur is not None:
             plot["current_kn"] = cur
+        plot["cond"] = self.cond.currentData()
         out = dict(self.c)
         out.update({"on": self.on.isChecked(), "vessel": v, "plot": plot,
                     "mode": "plot" if self.use_plot.isChecked() else "model",
@@ -10743,13 +10843,23 @@ class DpDialog(Dialog):
 
     # ------------------------------------------------------------------ vista
     def refresh_soon(self):
-        self._rt.start(250)
+        self._rt.start(500)
 
     def _cal_text(self):
         f = self.c.get("calibrated")
         if not f:
             return "Calculation not fitted to a plot: its results are «estimated»."
         return f"Fitted to the plot: thrust × {float(f):.2f}  (mean difference {self.c.get('cal_err', 0):.1f} kn)."
+
+    @staticmethod
+    def env_of(plot):
+        """Las condiciones de la plot, para el cálculo (dp_limits)."""
+        cond, cur = plot.get("cond", "std"), plot.get("current_kn")
+        if cond == "std":
+            return dp_std_env(cur)
+        if cond == "cur":
+            return lambda d, v: {"wind": (v, d), "current": (cur or 0.0, d), "waves": []}
+        return lambda d, v: {"wind": (v, d), "waves": []}
 
     def _ready(self, v):
         return v.get("thrusters") and v.get("loa") and v.get("beam") and v.get("draft")
@@ -10764,9 +10874,13 @@ class DpDialog(Dialog):
         if self._ready(v):
             try:
                 vv = dp_vessel_used(c)
-                assumed = {"current": (c["plot"]["current_kn"], 0)} if c["plot"].get("current_kn") else {}
-                pol.env_i = dp_envelope(vv, assumed, "intact", step=10, follow=True)
-                pol.env_w = dp_envelope(vv, assumed, "wcf", step=10, follow=True) if dp_groups(vv) else []
+                eo = self.env_of(c["plot"])
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                try:
+                    pol.env_i = dp_limits(vv, eo, "intact", step=15, iters=10)
+                    pol.env_w = dp_limits(vv, eo, "wcf", step=15, iters=10) if dp_groups(vv) else []
+                finally:
+                    QApplication.restoreOverrideCursor()
                 est = dp_vessel_geometry(vv)["estimated"]
                 pol.note = "dashed: all thrusters · solid: worst failure · dots: the plot"
                 if not self.c.get("calibrated"):
@@ -10784,9 +10898,12 @@ class DpDialog(Dialog):
         if not c["plot"][key] or not self._ready(c["vessel"]):
             say(self.msg, "To fit, fill in the vessel, the thrusters and the plot.", COL["err"])
             return
-        assumed = {"current": (c["plot"]["current_kn"], 0)} if c["plot"].get("current_kn") else {}
         c["calibrated"] = None
-        f, err = dp_calibrate(c["vessel"], c["plot"][key], assumed, key)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            f, err = dp_calibrate(c["vessel"], c["plot"][key], self.env_of(c["plot"]), key)
+        finally:
+            QApplication.restoreOverrideCursor()
         self.c["calibrated"], self.c["cal_err"] = f, err
         self.cal_lab.setText(self._cal_text())
         self.refresh()
@@ -13466,6 +13583,8 @@ def dp_env_at(d, t, hdg):
             dr = dir_interp([(r[0], r[idr]) for r in ser if len(r) > idr and r[idr] is not None], t)
             if hs is not None and tp is not None and dr is not None and hs >= 0.05:
                 waves.append((hs, tp, (dr - hdg) % 360))
+                if ih == 4:
+                    env["windsea"] = waves[-1]                # (el que crece con el viento en la envolvente)
         if not waves:                                                 # sin partes: el total
             hs = at([(r[0], r[1]) for r in ser if r[1] is not None], t)
             tp = at([(r[0], r[3]) for r in ser if r[3] is not None], t)
@@ -13499,9 +13618,16 @@ def dp_state(st, d, t, hdg):
         v = dp_vessel_used(c)
         out["u"], det = dp_utilization(v, env, case)
         out["group"] = det.get("worst_group")
-        rel = dp_envelope(v, {kk: vv for kk, vv in env.items() if kk != "wind"}, case, step=10)
-    out["env"] = [((dd + hdg) % 360, vmax) for dd, vmax in rel]
+        rel = dp_env_async(key, v, env, case)
+        out["pending"] = _DP_JOB["want"] is not None and _DP_JOB["want"][0] == key
+    out["env"] = [((dd + hdg) % 360, vmax) for dd, vmax in rel] if rel else []
     out["lim"] = dp_plot_limit(rel, wind[1]) if rel else None
+    if out.get("pending"):                               # (la envolvente aún se calcula: no se guarda)
+        u = out["u"]
+        out["level"] = ("alarm" if u >= float(c.get("alarm", 80)) else "warn" if u >= float(c.get("warn", 50))
+                        else "ok")
+        out["estimated"] = mode == "model" and not c.get("calibrated")
+        return out
     u = out["u"]
     out["level"] = ("alarm" if u >= float(c.get("alarm", 80)) else "warn" if u >= float(c.get("warn", 50)) else "ok")
     out["estimated"] = mode == "model" and not c.get("calibrated")
@@ -13510,6 +13636,38 @@ def dp_state(st, d, t, hdg):
 
 
 DP_LEVEL_COL = {"ok": "#5fd08a", "warn": "#ff8c42", "alarm": "#ff4d4d"}
+_DP_ENV = {}                                    # envolventes ya calculadas (relativas a proa)
+_DP_JOB = {"want": None, "thread": None, "last": None}
+
+
+def dp_env_async(key, vessel, env, case):
+    """La envolvente tarda (un problema lineal por dirección y paso): se calcula en otro hilo. Mientras, se usa la
+    última que hubo (gira con el barco: casi igual). Devuelve la envolvente relativa o None."""
+    if key in _DP_ENV:
+        _DP_JOB["last"] = _DP_ENV[key]
+        return _DP_ENV[key]
+    _DP_JOB["want"] = (key, json.loads(json.dumps(vessel)), dict(env), case)
+    th = _DP_JOB["thread"]
+    if th is None or not th.is_alive():
+        def work():
+            while True:
+                job = _DP_JOB["want"]
+                if job is None:
+                    return
+                k_, v_, e_, c_ = job
+                try:
+                    rel = dp_limits(v_, dp_grow_env(e_), c_, step=10, iters=12)
+                except Exception:                      # noqa: BLE001
+                    rel = []
+                if len(_DP_ENV) > 300:
+                    _DP_ENV.clear()
+                _DP_ENV[k_] = rel
+                if _DP_JOB["want"] is job:
+                    _DP_JOB["want"] = None
+                    return
+        _DP_JOB["thread"] = threading.Thread(target=work, daemon=True)
+        _DP_JOB["thread"].start()
+    return _DP_JOB["last"]
 
 
 def dp_vessel_used(c):
@@ -15957,8 +16115,12 @@ class MapWindow(Frameless):
         if sd is None:
             return
         self._dp = sd
+        if sd.get("pending"):                                 # (la envolvente se está calculando: luego se repinta)
+            QTimer.singleShot(250, self.update)
         col = self._dp_col(sd["level"])
         env = sd["env"]
+        if not env:
+            return
         w = sd.get("wind") or (0.0, 0.0)
         # escala: la que deja ver bien el viento de ahora y la envolvente cerca de él (lo que pase, al borde)
         lim_w = sd.get("lim") or 0.0
