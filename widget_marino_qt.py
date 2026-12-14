@@ -10923,8 +10923,9 @@ class DpDialog(Dialog):
 
                 def work():                               # (en otro hilo: escribir no se traba)
                     try:
-                        ei = dp_limits(vv, eo, "intact", step=15, iters=10)
-                        ew = dp_limits(vv, eo, "wcf", step=15, iters=10) if dp_groups(vv) else []
+                        with _dp_bg():
+                            ei = dp_limits(vv, eo, "intact", step=15, iters=10)
+                            ew = dp_limits(vv, eo, "wcf", step=15, iters=10) if dp_groups(vv) else []
                         job["res"] = (ei, ew, None)
                     except Exception as ex:               # noqa: BLE001
                         job["res"] = ([], [], ex)
@@ -13760,6 +13761,24 @@ def dp_state(st, d, t, hdg):
 
 
 DP_LEVEL_COL = {"ok": "#5fd08a", "warn": "#ff8c42", "alarm": "#ff4d4d"}
+_DP_BUSY = {"n": 0, "iv": None}
+
+
+class _dp_bg:
+    """Mientras un hilo calcula el DP, Python cambia de hilo mucho más a menudo: la interfaz (que suelta y vuelve a
+    pedir el intérprete en cada llamada a Qt) no espera 5 ms cada vez, y no se traba."""
+    def __enter__(self):
+        if _DP_BUSY["n"] == 0:
+            _DP_BUSY["iv"] = sys.getswitchinterval()
+            sys.setswitchinterval(0.0002)
+        _DP_BUSY["n"] += 1
+
+    def __exit__(self, *a):
+        _DP_BUSY["n"] -= 1
+        if _DP_BUSY["n"] == 0 and _DP_BUSY["iv"]:
+            sys.setswitchinterval(_DP_BUSY["iv"])
+
+
 _DP_ENV = {}                                    # envolventes ya calculadas (relativas a proa)
 _DP_JOB = {"want": None, "thread": None, "last": None}
 
@@ -13780,7 +13799,8 @@ def dp_env_async(key, vessel, env, case):
                     return
                 k_, v_, e_, c_ = job
                 try:
-                    rel = dp_limits(v_, dp_grow_env(e_), c_, step=15, iters=11)
+                    with _dp_bg():
+                        rel = dp_limits(v_, dp_grow_env(e_), c_, step=15, iters=11)
                 except Exception:                      # noqa: BLE001
                     rel = []
                 if len(_DP_ENV) > 300:
@@ -13842,6 +13862,8 @@ def dp_series(st, d, hdg):
                 try:
                     v_ = dp_vessel_used(c_)
                     case = c_.get("case", "wcf")
+                    bg = _dp_bg()
+                    bg.__enter__()
                     for t in sorted({r[0] for r in d_["wind_series"]}):
                         env, _ = dp_env_at(d_, t, h_)
                         w = env.get("wind")
@@ -13857,6 +13879,9 @@ def dp_series(st, d, hdg):
                             break
                 except Exception:                      # noqa: BLE001
                     out = []
+                finally:
+                    if "bg" in locals():
+                        bg.__exit__()
                 if _DP_SER["want"] is job:
                     if len(cache) > 20:
                         cache.clear()
@@ -16317,8 +16342,13 @@ class MapWindow(Frameless):
         if sd is None:
             return
         self._dp = sd
-        if sd.get("pending"):                                 # (la envolvente se está calculando: luego se repinta)
-            QTimer.singleShot(250, self.update)
+        if sd.get("pending"):                                 # (la envolvente se está calculando: se repinta solo
+            t_ = getattr(self, "_dp_poll", None)              #  cuando esté, sin redibujar el mapa entretanto)
+            if t_ is None:
+                t_ = self._dp_poll = QTimer(self, interval=150)
+                t_.timeout.connect(lambda: (_DP_JOB["want"] is None) and (self._dp_poll.stop(), self.update()))
+            if not t_.isActive():
+                t_.start()
         col = self._dp_col(sd["level"])
         env = sd["env"]
         if not env:
