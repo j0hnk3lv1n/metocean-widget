@@ -4090,7 +4090,12 @@ DP_TYPES = {
 # Empuje a punto fijo por kW (estimación típica; el del fabricante, si se conoce, va en "thrust_kn")
 DP_WAVE_CN = 0.04          # momento de guiñada de la deriva de las olas, por Lpp² (estimación típica)
 DP_KN_PER_KW = {"tunnel": 0.11, "azimuth": 0.15, "main": 0.13}
-DP_REVERSE = {"tunnel": 0.90, "main": 0.60}           # empuje hacia atrás / al otro lado, fracción del máximo
+DP_REVERSE = {"tunnel": 1.0, "main": 0.60}            # empuje hacia atrás / al otro lado, fracción del máximo
+                                                       # (un túnel no tiene «adelante»: igual a los dos lados)
+DP_DYN = 1.25              # factor dinámico de DNV-ST-0111 (nivel 1) sobre viento, corriente y olas: cubre rachas
+                           # y movimientos que un cálculo estático no ve
+DP_MODEL_VER = 2           # cambia si cambia el modelo: los ajustes a la plot hechos con otro modelo caducan
+DP_FIT_POOR_KN = 3.0       # ajuste a la plot «pobre» si la diferencia media pasa de esto
 
 
 # ---------------------------------------------------------------------------------------------------------- perfil
@@ -4252,8 +4257,10 @@ def dp_wave_drift(g, hs, tp, frm):
     return X / 1000, Y / 1000, N / 1000
 
 
-def dp_env_load(g, env):
-    """env = {"wind": (kn, from°), "current": (kn, from°), "waves": [(Hs, Tp, from°), …]} → (X, Y, N) total."""
+def dp_env_load(g, env, dyn=None):
+    """env = {"wind": (kn, from°), "current": (kn, from°), "waves": [(Hs, Tp, from°), …]} → (X, Y, N) total,
+    ya multiplicado por el factor dinámico (DP_DYN, como DNV-ST-0111 nivel 1)."""
+    f = DP_DYN if dyn is None else dyn
     X = Y = N = 0.0
     if env.get("wind"):
         a = dp_wind_force(g, env["wind"][0] * DP_KN, env["wind"][1]); X += a[0]; Y += a[1]; N += a[2]
@@ -4261,7 +4268,7 @@ def dp_env_load(g, env):
         a = dp_current_force(g, env["current"][0] * DP_KN, env["current"][1]); X += a[0]; Y += a[1]; N += a[2]
     for hs, tp, frm in env.get("waves") or ():
         a = dp_wave_drift(g, hs, tp, frm); X += a[0]; Y += a[1]; N += a[2]
-    return X, Y, N
+    return X * f, Y * f, N * f
 
 
 # ------------------------------------------------------------------------------------- programación lineal (símplex)
@@ -4759,6 +4766,10 @@ from PySide6.QtWidgets import (QApplication, QWidget, QFrame, QLabel, QVBoxLayou
                                QGridLayout, QFileDialog, QColorDialog, QProxyStyle, QStyle,
                                QListWidget, QListWidgetItem, QAbstractItemView, QTextBrowser, QGraphicsEffect,
                                QTableWidget, QTableWidgetItem, QHeaderView, QSystemTrayIcon)
+try:                                                      # (leer la capability plot de un PDF)
+    from PySide6.QtPdf import QPdfDocument
+except ImportError:                                       # pragma: no cover
+    QPdfDocument = None
 import json                       # noqa: E402
 import subprocess                 # noqa: E402
 from datetime import datetime, timezone   # noqa: E402
@@ -11005,6 +11016,16 @@ class DpDialog(Dialog):
                 self.pl.setItem(r_, c_, QTableWidgetItem("" if a not in src else f"{float(src[a]):g}"))
         self.pl.setMinimumHeight(220)
         right.addWidget(self.pl, 1)
+        ir = QHBoxLayout()
+        b_pdf = QPushButton("Import the plot from a PDF or picture…")
+        b_pdf.setCursor(Qt.PointingHandCursor)
+        b_pdf.setToolTip("If the PDF has the table of limits, it is read from it. If it only has the drawing, you mark\n"
+                         "the centre, the outer ring and 0°, click the line, and it is followed all round.")
+        b_pdf.clicked.connect(lambda: dp_import_plot_file(self.app, self))
+        b_pdf.setEnabled(QPdfDocument is not None)
+        ir.addWidget(b_pdf)
+        ir.addStretch(1)
+        right.addLayout(ir)
         cr = QHBoxLayout()
         cr.addWidget(self.label("Conditions"))
         self.cond = QComboBox()
@@ -11033,8 +11054,16 @@ class DpDialog(Dialog):
         self.polar = DpPolar()
         right.addWidget(self.polar, 1)
         self.msg = self.add(self.label("", "hint"))
-        bt = self.buttons([("Import…", self.imp, False), ("Export…", self.exp, False), ("Close", self.close, False),
+        bt = self.buttons([("Open vessel file…", self.imp, False), ("Save vessel to a file…", self.exp, False),
+                           ("Close", self.close, False),
                            ("Apply", lambda: self.apply(), False), ("Save", lambda: self.go(True), True)])
+        bt["Save vessel to a file…"].setToolTip(
+            "Keeps this vessel (its data, its capability plot and its fit) in a .dpvessel.json file:\n"
+            "to use it on another PC or project, send it to a colleague, or keep one file per vessel.\n"
+            "You never write it by hand: the widget makes it.")
+        bt["Open vessel file…"].setToolTip(
+            "Loads a vessel saved before with «Save vessel to a file…».\n"
+            "For the vessel's capability plot in PDF, use «Import the plot from a PDF or picture…».")
         self.th.itemChanged.connect(lambda *_: self.refresh_soon())
         self.pl.itemChanged.connect(lambda *_: self.refresh_soon())
         for e in list(self.dims.values()) + [self.pcur]:
@@ -11176,8 +11205,12 @@ class DpDialog(Dialog):
         if not dp_cal_valid(dict(self.collect(), calibrated=f, cal_sig=self.c.get("cal_sig"))):
             return ("Fit OUTDATED: the vessel or the plot changed after fitting, so it is not applied. "
                     "Fit again.")
-        return (f"Fitted to the plot: thrust × {float(f):.2f}  (mean difference {self.c.get('cal_err', 0):.1f} kn). "
-                "Still «estimated»: the fit only adjusts the thrust, not the wind, current or wave loads.")
+        err = float(self.c.get("cal_err") or 0)
+        poor = (f"\nPOOR FIT: the calculation is on average {err:.0f} kn away from the plot — one thrust factor "
+                "cannot fix the shape. Check the vessel data, the thrusters and the plot conditions."
+                if err > DP_FIT_POOR_KN else "")
+        return (f"Fitted to the plot: thrust × {float(f):.2f}  (mean difference {err:.1f} kn). "
+                "Still «estimated»: the fit only adjusts the thrust, not the wind, current or wave loads." + poor)
 
     @staticmethod
     def env_of(plot):
@@ -11280,6 +11313,13 @@ class DpDialog(Dialog):
             say(self.msg, "")
         pol.update()
 
+    def set_plot_column(self, col, pts):
+        """Llena una columna de la plot (1 = todos, 2 = peor falla) con [(dirección, kn)] cada 15°."""
+        vals = {int(a) % 360: v for a, v in pts}
+        for r_, a in enumerate(self.PLOT_DIRS):
+            self.pl.setItem(r_, col, QTableWidgetItem("" if a not in vals else f"{float(vals[a]):g}"))
+        self.refresh_soon()
+
     def calibrate(self):
         c = self.collect()
         key = "wcf" if c["plot"]["wcf"] else "intact"
@@ -11369,14 +11409,14 @@ class DpDialog(Dialog):
     def exp(self):
         c = self.collect()
         nm = (c["vessel"].get("name") or "vessel").replace(" ", "_")
-        path, _ = QFileDialog.getSaveFileName(self, "Export DP vessel", f"{nm}.dpvessel.json", "DP vessel (*.json)")
+        path, _ = QFileDialog.getSaveFileName(self, "Save vessel to a file", f"{nm}.dpvessel.json", "DP vessel (*.json)")
         if path:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump({k_: c.get(k_) for k_ in ("vessel", "plot", "calibrated", "cal_err", "cal_sig")}, f, indent=1)
-            say(self.msg, f"Exported to {os.path.basename(path)}", COL["ok"])
+            say(self.msg, f"Saved to {os.path.basename(path)}", COL["ok"])
 
     def imp(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Import DP vessel", "", "DP vessel (*.json)")
+        path, _ = QFileDialog.getOpenFileName(self, "Open vessel file", "", "DP vessel (*.json)")
         if not path:
             return
         try:
@@ -11405,7 +11445,479 @@ class DpDialog(Dialog):
         DpDialog._open[DpDialog] = d
         d.restoreGeometry(geo)
         d.show()
-        say(d.msg, f"Imported {os.path.basename(path)} — Save to keep it.", COL["ok"])
+        say(d.msg, f"Opened {os.path.basename(path)} — Save to use it.", COL["ok"])
+
+# ----------------------------------------------------------------------------- capability plot desde un PDF
+def dp_plot_tables(text):
+    """Tablas de una capability plot dentro del texto de un PDF: [(nombre, [(dirección°, valor), …]), …].
+    Dos formas: una fila por dirección («0  75.0  46.5») o una fila de direcciones y debajo una fila por caso.
+    Solo valen las que tienen al menos 8 direcciones distintas entre 0 y 360 en orden creciente."""
+    num = r"[-+]?\d+(?:[.,]\d+)?"
+    lines = [ln for ln in re.split(r"[\r\n]+", text or "") if ln.strip()]
+    rows = []
+    for ln in lines:
+        vals = [float(x.replace(",", ".")) for x in re.findall(num, ln)]
+        label = re.sub(num, " ", ln).strip(" :|-\t")
+        rows.append((vals, label))
+    out = []
+    # (a) una fila por dirección: bloques seguidos con el primer número creciente 0…360
+    i = 0
+    while i < len(rows):
+        j, block = i, []
+        while j < len(rows) and len(rows[j][0]) >= 2 and 0 <= rows[j][0][0] <= 360 \
+                and (not block or rows[j][0][0] > block[-1][0]) and len(rows[j][0]) == len(rows[i][0]):
+            block.append(rows[j][0])
+            j += 1
+        if len(block) >= DP_PLOT_MIN:
+            head = rows[i - 1][1] if i > 0 else ""
+            names = [x for x in re.split(r"\s{2,}|\t|\|", head) if x.strip()][1:] if head else []
+            for k in range(1, len(block[0])):
+                pts = [(r[0] % 360, r[k]) for r in block if r[0] < 360 or r[0] % 360 != block[0][0] % 360]
+                if all(0 < v < 250 for _, v in pts):
+                    nm = names[k - 1].strip() if k - 1 < len(names) else f"column {k}"
+                    out.append((nm, sorted(dict(pts).items())))
+            i = j
+        else:
+            i += 1
+    # (b) una fila de direcciones y, debajo, una fila de valores por caso
+    for i, (vals, _) in enumerate(rows):
+        if len(vals) >= DP_PLOT_MIN and vals == sorted(vals) and len(set(vals)) == len(vals) \
+                and vals[0] >= 0 and vals[-1] <= 360:
+            for vals2, lab in rows[i + 1:i + 6]:
+                if len(vals2) == len(vals) and all(0 < v < 250 for v in vals2):
+                    out.append((lab or f"row {len(out) + 1}", sorted(dict((a % 360, b) for a, b in zip(vals, vals2)).items())))
+    return out
+
+
+def dp_resample15(pts):
+    """Los puntos de una plot pasados a la tabla (cada 15°), interpolando entre los vecinos como se dibuja la plot.
+    → ([(dirección, kn)], ¿se ha interpolado alguno?)"""
+    pts = sorted((float(a) % 360, float(v)) for a, v in pts)
+    have = dict(pts)
+    out, interp = [], False
+    for a in range(0, 360, 15):
+        if a in have:
+            out.append((a, round(have[a], 1)))
+        else:
+            out.append((a, round(dp_plot_limit(pts, a), 1)))
+            interp = True
+    return out, interp
+
+
+class DpPlotCanvas(QWidget):
+    """La página (o la imagen) de la plot, ajustada a la ventana, con lo marcado encima. Avisa de cada clic con
+    la posición en píxeles de la imagen."""
+    def __init__(self, on_click):
+        super().__init__()
+        self.img, self.on_click, self.marks = None, on_click, {}
+        self.zoom, self.pan, self._drag = 1.0, QPointF(0, 0), None
+        self.setMinimumSize(560, 560)
+        self.setCursor(Qt.CrossCursor)
+        self.setToolTip("Mouse wheel: zoom · right button: move the page")
+
+    def set_image(self, img):
+        self.img = img
+        self.zoom, self.pan = 1.0, QPointF(0, 0)
+        self.update()
+
+    def _geom(self):
+        if self.img is None or self.img.isNull():
+            return None
+        s = min(self.width() / self.img.width(), self.height() / self.img.height()) * self.zoom
+        w, h = self.img.width() * s, self.img.height() * s
+        return s, (self.width() - w) / 2 + self.pan.x(), (self.height() - h) / 2 + self.pan.y()
+
+    def wheelEvent(self, e):                             # zoom alrededor del ratón (las plots suelen ser pequeñas)
+        q = self.to_img(e.position())
+        if q is None:
+            return
+        self.zoom = max(1.0, min(12.0, self.zoom * (1.25 if e.angleDelta().y() > 0 else 0.8)))
+        w = self.to_wid(*q)
+        self.pan += e.position() - w
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None:
+            self.pan += e.position() - self._drag
+            self._drag = e.position()
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        self._drag = None
+
+    def to_img(self, p):
+        g = self._geom()
+        return None if g is None else ((p.x() - g[1]) / g[0], (p.y() - g[2]) / g[0])
+
+    def to_wid(self, x, y):
+        s, ox, oy = self._geom()
+        return QPointF(ox + x * s, oy + y * s)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.RightButton:
+            self._drag = e.position()
+            return
+        q = self.to_img(e.position())
+        if q and 0 <= q[0] < self.img.width() and 0 <= q[1] < self.img.height():
+            self.on_click(q)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor("#ffffff"))
+        g = self._geom()
+        if g is None:
+            return
+        s, ox, oy = g
+        p.drawImage(QRectF(ox, oy, self.img.width() * s, self.img.height() * s), self.img)
+        m = self.marks
+        if m.get("center"):
+            c = self.to_wid(*m["center"])
+            p.setPen(QPen(QColor("#ff00aa"), 2))
+            p.drawLine(c + QPointF(-10, 0), c + QPointF(10, 0))
+            p.drawLine(c + QPointF(0, -10), c + QPointF(0, 10))
+            if m.get("ring"):
+                r = math.dist(m["center"], m["ring"]) * s
+                p.setPen(QPen(QColor("#ff00aa"), 1.5, Qt.DashLine))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(c, r, r)
+            if m.get("zero"):
+                p.setPen(QPen(QColor("#ff00aa"), 2))
+                p.drawLine(c, self.to_wid(*m["zero"]))
+        pts = m.get("pts") or {}
+        for a, q in pts.items():
+            w = self.to_wid(*q[:2])
+            p.setPen(QPen(QColor("#000000"), 1))
+            p.setBrush(QColor("#00c853") if q[2] else QColor("#ffab00"))
+            p.drawEllipse(w, 5, 5)
+        for a in m.get("missing") or []:
+            if m.get("center") and m.get("ring"):
+                w = self.to_wid(*m["ray"](a, 0.15))
+                p.setPen(QPen(QColor("#ff1744"), 2))
+                p.drawLine(w + QPointF(-5, -5), w + QPointF(5, 5))
+                p.drawLine(w + QPointF(-5, 5), w + QPointF(5, -5))
+
+
+class DpPlotDigitizer(Dialog):
+    """Leer una capability plot dibujada (PDF o imagen): se marca el centro, el anillo de fuera con su valor, el 0°
+    y el color de la línea; el widget sigue esa línea en cada dirección (cada 15°) y lo que no encuentre o esté mal
+    se corrige con un clic. El resultado va a la tabla de la ventana DP."""
+    STEPS = ("1 · Click the CENTRE of the plot.",
+             "2 · Click on the OUTER ring of the scale and write its value below.",
+             "3 · Click on the 0° mark (wind from ahead).",
+             "4 · Click on the line you want (all thrusters or worst failure): it is followed all round.",
+             "Done: green = found. Orange = corrected by hand, ✕ = not found. Click near a direction to set or "
+             "correct it.")
+
+    def __init__(self, app, dlg, path):
+        super().__init__(app, "Capability plot from a drawing")
+        self.dlg, self.path = dlg, path
+        self.step, self.m, self.color = 0, {}, None
+        self.pdf = None
+        self.add(self.label("Read the plot from the drawing", "title"))
+        top = QHBoxLayout()
+        self.page = QComboBox()
+        top.addWidget(self.label("Page"))
+        top.addWidget(self.page)
+        top.addStretch(1)
+        self.add(top)
+        self.canvas = DpPlotCanvas(self.click)
+        self.canvas.setMinimumSize(720, 720)
+        self.add(self.canvas)
+        self.info = self.label("", "hint", wrap=True)
+        self.add(self.info)
+        row = QHBoxLayout()
+        row.addWidget(self.label("Outer ring ="))
+        self.ring_v = QLineEdit()
+        self.ring_v.setFixedWidth(60)
+        row.addWidget(self.ring_v)
+        self.unit = QComboBox()
+        self.unit.addItem("kn", 1.0)
+        self.unit.addItem("m/s", 1.0 / DP_KN)
+        row.addWidget(self.unit)
+        self.sense = QComboBox()
+        self.sense.addItem("angles clockwise (90° = starboard)", 1)
+        self.sense.addItem("angles anticlockwise (90° = port)", -1)
+        row.addWidget(self.sense)
+        row.addStretch(1)
+        self.add(row)
+        row2 = QHBoxLayout()
+        row2.addWidget(self.label("Put it in"))
+        self.target = QComboBox()
+        self.target.addItem("All thrusters", 1)
+        self.target.addItem("Worst failure", 2)
+        row2.addWidget(self.target)
+        row2.addStretch(1)
+        b_re = QPushButton("Start again")
+        b_re.clicked.connect(self.restart)
+        row2.addWidget(b_re)
+        self.b_ok = QPushButton("Use these values")
+        self.b_ok.clicked.connect(self.use)
+        row2.addWidget(self.b_ok)
+        self.add(row2)
+        self.msg = self.label("", wrap=True)
+        self.add(self.msg)
+        for w in (self.ring_v,):
+            w.textChanged.connect(self.retrace)
+        self.unit.currentIndexChanged.connect(self.retrace)
+        self.sense.currentIndexChanged.connect(self.retrace)
+        self.page.currentIndexChanged.connect(self.load_page)
+        self._load()
+
+    # ------------------------------------------------------------------ archivo
+    def _load(self):
+        if self.path.lower().endswith(".pdf"):
+            self.pdf = QPdfDocument(self)
+            self.pdf.load(self.path)
+            for i in range(self.pdf.pageCount()):
+                self.page.addItem(f"{i + 1}", i)
+            pick = 0                                     # (la primera página con poco texto: suele ser el dibujo)
+            for i in range(self.pdf.pageCount()):
+                if len(self.pdf.getAllText(i).text()) < 1500:
+                    pick = i
+                    break
+            self.page.setCurrentIndex(pick)
+            self.load_page()
+        else:
+            self.page.addItem("1", 0)
+            self.page.setEnabled(False)
+            self.canvas.set_image(QImage(self.path).convertToFormat(QImage.Format_RGB32))
+            self.restart()
+
+    def load_page(self):
+        if self.pdf is None:
+            return
+        i = self.page.currentData() or 0
+        sz = self.pdf.pagePointSize(i)
+        k = 2000 / max(sz.width(), sz.height(), 1)
+        img = self.pdf.render(i, QSize(int(sz.width() * k), int(sz.height() * k)))
+        bg = QImage(img.size(), QImage.Format_RGB32)    # (sobre blanco: las páginas transparentes)
+        bg.fill(QColor("#ffffff"))
+        p = QPainter(bg)
+        p.drawImage(0, 0, img)
+        p.end()
+        self.canvas.set_image(bg)
+        self.restart()
+
+    # ------------------------------------------------------------------ pasos
+    def restart(self):
+        self.step, self.m, self.color = 0, {}, None
+        self.canvas.marks = {}
+        self._say()
+        self.canvas.update()
+
+    def _say(self):
+        self.info.setText(self.STEPS[min(self.step, 4)])
+
+    def click(self, q):
+        if self.step == 0:
+            self.m["center"] = q
+            self.step = 1
+        elif self.step == 1:
+            self.m["ring"] = q
+            self.step = 2
+            self.ring_v.setFocus()
+        elif self.step == 2:
+            self.m["zero"] = q
+            self.step = 3
+        elif self.step == 3:
+            self.color = self._color_at(q)
+            self.step = 4
+            self.retrace()
+        else:                                            # corregir: la dirección más cercana al clic
+            a, r = self._polar(q)
+            if a is None:
+                return
+            d = int(round(a / 15.0)) * 15 % 360
+            self.m.setdefault("pts", {})[d] = (self.ray(d, r)[0], self.ray(d, r)[1], False)
+            self.m["missing"] = [x for x in self.m.get("missing", []) if x != d]
+        self.canvas.marks = dict(self.m, ray=self.ray)
+        self._say()
+        self.canvas.update()
+
+    def _color_at(self, q):
+        img = self.canvas.img
+        best, bd = None, -1
+        for dx in range(-3, 4):                          # (el píxel más «de color» cerca del clic: no el fondo)
+            for dy in range(-3, 4):
+                x, y = int(q[0]) + dx, int(q[1]) + dy
+                if 0 <= x < img.width() and 0 <= y < img.height():
+                    c = img.pixelColor(x, y)
+                    d = 765 - (c.red() + c.green() + c.blue())
+                    if d > bd:
+                        best, bd = c, d
+        return best
+
+    def _geom(self):
+        c, rg, z = self.m.get("center"), self.m.get("ring"), self.m.get("zero")
+        if not (c and rg and z):
+            return None
+        r_px = math.dist(c, rg)
+        a0 = math.atan2(z[1] - c[1], z[0] - c[0])        # (ángulo en la imagen del 0°)
+        return c, r_px, a0, self.sense.currentData()
+
+    def ray(self, d, frac_or_r):
+        """El punto de la imagen en la dirección d (°) a una distancia: fracción del anillo (≤ 2) o píxeles."""
+        c, r_px, a0, sg = self._geom()
+        r = frac_or_r * r_px if frac_or_r <= 2 else frac_or_r
+        a = a0 + sg * math.radians(d)
+        return (c[0] + r * math.cos(a), c[1] + r * math.sin(a))
+
+    def _polar(self, q):
+        g = self._geom()
+        if g is None:
+            return None, None
+        c, r_px, a0, sg = g
+        a = math.degrees(math.atan2(q[1] - c[1], q[0] - c[0]) - a0) * sg % 360
+        return a, math.dist(c, q)
+
+    def retrace(self):
+        if self.step < 4 or self.color is None or self._geom() is None:
+            return
+        img, col = self.canvas.img, self.color
+        c, r_px, a0, sg = self._geom()
+        keep = {d: q for d, q in (self.m.get("pts") or {}).items() if not q[2]}   # (lo corregido a mano se queda)
+        pts, miss = {}, []
+        for d in range(0, 360, 15):
+            if d in keep:
+                pts[d] = keep[d]
+                continue
+            found = None
+            r = r_px * 1.04
+            while r > r_px * 0.02:                       # desde fuera hacia dentro: el primer píxel de ese color
+                x, y = self.ray(d, r)
+                xi, yi = int(x), int(y)
+                if 0 <= xi < img.width() and 0 <= yi < img.height():
+                    p_ = img.pixelColor(xi, yi)
+                    if abs(p_.red() - col.red()) + abs(p_.green() - col.green()) + abs(p_.blue() - col.blue()) < 90:
+                        found = (x, y, True)
+                        break
+                r -= 0.5
+            if found:
+                pts[d] = found
+            else:
+                miss.append(d)
+        self.m["pts"], self.m["missing"] = pts, miss
+        self.canvas.marks = dict(self.m, ray=self.ray)
+        self.canvas.update()
+        vals = self.values()
+        if vals:
+            say(self.msg, f"{len(vals)} directions read: {min(v for _, v in vals):.0f}–{max(v for _, v in vals):.0f} kn"
+                + (f" · not found: {', '.join(f'{x}°' for x in miss)}" if miss else ""), COL["dim"])
+
+    def values(self):
+        """[(dirección, kn)] de lo leído; [] si falta el valor del anillo."""
+        try:
+            ring = float(self.ring_v.text().replace(",", "."))
+        except ValueError:
+            say(self.msg, "Write the value of the outer ring.", COL["err"])
+            return []
+        if not (math.isfinite(ring) and ring > 0) or self._geom() is None:
+            return []
+        c, r_px, _, _ = self._geom()
+        f = self.unit.currentData()
+        return [(d, round(math.dist(c, q[:2]) / r_px * ring * f, 1)) for d, q in sorted((self.m.get("pts") or {}).items())]
+
+    def use(self):
+        vals = self.values()
+        why = dp_plot_check(vals) if vals else "nothing read yet"
+        if why:
+            say(self.msg, f"Not usable yet: {why}. Click near the missing directions to set them.", COL["err"])
+            return
+        self.dlg.set_plot_column(self.target.currentData(), vals)
+        say(self.dlg.msg, f"Plot read from the drawing into «{self.target.currentText()}»: check the values in the "
+            "table, then Save.", COL["ok"])
+        self.close()
+
+
+class DpPlotTables(Dialog):
+    """Las tablas encontradas en el texto del PDF: cuál va a cada columna, y en qué unidad."""
+    def __init__(self, app, dlg, path, tables):
+        super().__init__(app, "Capability plot from a PDF")
+        self.dlg, self.path, self.tables = dlg, path, tables
+        self.add(self.label("Tables found in the PDF", "title"))
+        self.add(self.label("Choose which one is «All thrusters» and which «Worst failure». Directions that are not "
+                            "every 15° are interpolated into the table's rows.", "hint", wrap=True))
+        g = QGridLayout()
+        self.cb = {}
+        for r_, (key, lab) in enumerate(((1, "All thrusters"), (2, "Worst failure"))):
+            g.addWidget(self.label(lab), r_, 0)
+            cb = QComboBox()
+            cb.addItem("— (leave it)", None)
+            for i, (nm, pts) in enumerate(tables):
+                cb.addItem(f"{nm}: {len(pts)} directions, {min(v for _, v in pts):g}–{max(v for _, v in pts):g}", i)
+            order = sorted(range(len(tables)), key=lambda i_: -sum(v for _, v in tables[i_][1]) / len(tables[i_][1]))
+            if len(order) >= key:                        # (la de más viento: todos los propulsores)
+                cb.setCurrentIndex(order[key - 1] + 1)
+            g.addWidget(cb, r_, 1)
+            self.cb[key] = cb
+        g.addWidget(self.label("Unit"), 2, 0)
+        self.unit = QComboBox()
+        self.unit.addItem("kn", 1.0)
+        self.unit.addItem("m/s", 1.0 / DP_KN)
+        g.addWidget(self.unit, 2, 1)
+        self.add(g)
+        row = QHBoxLayout()
+        b_draw = QPushButton("Read the drawing instead")
+        b_draw.clicked.connect(self.draw)
+        row.addWidget(b_draw)
+        row.addStretch(1)
+        b_ok = QPushButton("Use them")
+        b_ok.clicked.connect(self.use)
+        row.addWidget(b_ok)
+        self.add(row)
+        self.msg = self.label("", wrap=True)
+        self.add(self.msg)
+
+    def draw(self):
+        self.close()
+        d = DpPlotDigitizer(self.app, self.dlg, self.path)
+        DpPlotDigitizer._open[DpPlotDigitizer] = d
+        d.show()
+
+    def use(self):
+        f, done = self.unit.currentData(), []
+        for key, cb in self.cb.items():
+            i = cb.currentData()
+            if i is None:
+                continue
+            pts, interp = dp_resample15([(a, v * f) for a, v in self.tables[i][1]])
+            why = dp_plot_check(self.tables[i][1])
+            if why:
+                say(self.msg, f"«{self.tables[i][0]}»: {why}.", COL["err"])
+                return
+            self.dlg.set_plot_column(key, pts)
+            done.append(("All thrusters", "Worst failure")[key - 1] + (" (interpolated to 15°)" if interp else ""))
+        if not done:
+            say(self.msg, "Choose at least one table.", COL["err"])
+            return
+        say(self.dlg.msg, "Plot from the PDF: " + ", ".join(done) + ". Check the table, then Save.", COL["ok"])
+        self.close()
+
+
+def dp_import_plot_file(app, dlg):
+    """Desde la ventana DP: elegir el PDF (o la imagen) de la capability plot. Si el PDF trae la tabla de valores, se
+    usa; si no, se lee el dibujo."""
+    path, _ = QFileDialog.getOpenFileName(dlg, "Capability plot (PDF or picture)", "",
+                                          "Capability plot (*.pdf *.png *.jpg *.jpeg *.bmp)")
+    if not path:
+        return
+    tables = []
+    if path.lower().endswith(".pdf"):
+        doc = QPdfDocument()
+        if doc.load(path) != QPdfDocument.Error.None_:
+            say(dlg.msg, f"Cannot open {os.path.basename(path)} (protected or damaged?).", COL["err"])
+            return
+        for i in range(doc.pageCount()):
+            tables += dp_plot_tables(doc.getAllText(i).text())
+    if tables:
+        d = DpPlotTables(app, dlg, path, tables)
+    else:
+        d = DpPlotDigitizer(app, dlg, path)
+    type(d)._open[type(d)] = d
+    d.show()
+    return d
+
 
 # ====================================================================== ui_help.py ===
 # Textos de la ayuda. @wind@ @cur@ @wave@ @tide@ @dim@ se cambian por los colores del widget.
@@ -11695,10 +12207,17 @@ worst failure) and choose <b>Use the plot</b>. The use is (wind ÷ limit)². It 
 waves are like the ones the plot was made for (they are written on it; choose them under «Conditions», and the pill
 shows them). The plot needs at least 8 directions, with no gap of more than 45° (also from the last one round to the
 first) and every limit above 0; otherwise it is not saved. The table has a row every 15°: a plot imported from a
-file must use those directions too (one made every 10°, for instance, has to be typed in by hand).</li>
+file must use those directions too (one made every 10°, for instance, has to be typed in by hand).
+<b>Import the plot from a PDF or picture…</b> fills the table for you: if the PDF has the table of limits, it is read
+from it (values every 10° are interpolated to the 15° rows); if it only has the drawing, you click the centre, the
+outer ring (and write its value and unit), the 0° mark and the line you want, and the widget follows that line all
+round. Mouse wheel to zoom, right button to move the page; click near a direction to correct it. Always check the
+values in the table before saving.</li>
 <li><b>Without documents</b>: length, beam, draft and the thrusters (position, power, the group lost together in the
 worst failure, rudder). The widget adds up the wind (Blendermann coefficients for the vessel type), the current and the
-drift of each sea (swell and wind sea apart), and shares the thrust out between the thrusters. Without a plot to fit
+drift of each sea (swell and wind sea apart), multiplies them by <b>1.25</b> (the dynamic factor of DNV-ST-0111
+level 1, for gusts and motions a static calculation does not see), and shares the thrust out between the thrusters.
+Tunnel thrusters push the same both ways unless you write another astern thrust. Without a plot to fit
 it to, it is <b>estimated</b>: areas, coefficients and thrust per kW are typical values, not your vessel's.
 Optional, per thruster: <b>Loss (%)</b> (thrust lost to the hull, the other thrusters and the incoming current;
 typically 10–25 %) and, for azimuths, <b>No-go (°)</b>: the directions it must not push towards (e.g.
@@ -11707,7 +12226,15 @@ run every thruster at full power together, the thrust of each one comes down (th
 </ul>
 <p>With both, <b>Fit the calculation to the plot</b> adjusts the thrust until the calculation gives the plot; from then
 on the widget calculates with the real forecast (wind, swell, wind sea and current, each from its own side), which a
-plot cannot do.</p>
+plot cannot do. One factor cannot change the shape of the figure: if the calculation stays on average more than 3 kn
+from the plot, the pill says <b>POOR fit</b> — check the vessel data, the thrusters and the plot conditions.
+A fit made with an earlier version of the model is marked OUTDATED: fit again.</p>
+<p><b>Save vessel to a file…</b> keeps the vessel (data, plot and fit) in a <i>.dpvessel.json</i> file that the widget
+makes for you — to use it on another PC or project, or to keep one file per vessel. <b>Open vessel file…</b> loads one
+of those files. They are not written by hand.</p>
+<p>The % of the calculation («estimated») is shown in steps of 5 and with «~» (e.g. «~45 %»): its uncertainty is
+some ±20–30 %, and a number to the unit would look more precise than it is. With the plot, the % is
+(wind ÷ limit)²: exact at 100 %, approximate below it (waves and current do not grow exactly like that).</p>
 <h3>On the map</h3>
 <p>The coloured line around the vessel is the <b>envelope</b>: the most wind the DP can take from each side, with this
 hour's current and swell, while the wind sea grows with the wind. The dot is the wind now (where it comes from and how
@@ -11736,7 +12263,8 @@ current or waves in the forecast (the load would be short); an hour without wind
 <h3>Heading</h3>
 <p>The DP is worked out with a real heading only: the gyro / compass by NMEA, or the heading typed on the map. The
 course over ground (COG) does not count: on DP the vessel can be stopped pointing anywhere. Without one, the pill
-says so and nothing is drawn.</p>
+says so and nothing is drawn. A typed heading never expires: the pill says «manual heading» so you remember to
+update it.</p>
 <h3>Notifications</h3>
 <p>With <b>Notify me when it turns orange or red within the next … hours</b> (DP window), the widget looks every
 minute at those hours with the heading of now. When it gets worse (green → orange → red) it tells you once: a message
@@ -12124,10 +12652,17 @@ tras la peor falla) y se elige <b>Use the plot</b>. El uso es (viento ÷ límite
 olas se parecen a las de la plot (vienen escritas en ella; se eligen en «Conditions» y la pastilla las muestra). La plot
 necesita al menos 8 direcciones, sin huecos de más de 45° (también del último rumbo al primero, pasando por 360°) y
 todos los límites mayores que 0; si no, no se guarda. La tabla tiene una fila cada 15°: una plot importada de un
-archivo tiene que usar esas direcciones (una hecha cada 10°, por ejemplo, hay que escribirla a mano).</li>
+archivo tiene que usar esas direcciones (una hecha cada 10°, por ejemplo, hay que escribirla a mano).
+<b>Import the plot from a PDF or picture…</b> llena la tabla: si el PDF trae la tabla de límites, se lee de ahí (los
+valores cada 10° se interpolan a las filas de 15°); si solo trae el dibujo, se hace clic en el centro, en el anillo de
+fuera (y se escribe su valor y unidad), en la marca de 0° y en la línea que se quiere, y el widget sigue esa línea
+alrededor. Rueda del ratón para acercar, botón derecho para mover la página; un clic cerca de una dirección la
+corrige. Revisa siempre los valores de la tabla antes de guardar.</li>
 <li><b>Sin documentación</b>: eslora, manga, calado y los propulsores (posición, potencia, el grupo que se pierde junto
 en la peor falla, timón). El widget suma el viento (coeficientes de Blendermann según el tipo de barco), la corriente y
-la deriva de cada mar (swell y mar de viento por separado), y reparte el empuje entre los propulsores. Sin una plot con
+la deriva de cada mar (swell y mar de viento por separado), lo multiplica por <b>1,25</b> (el factor dinámico de
+DNV-ST-0111 nivel 1, por las rachas y los movimientos que un cálculo estático no ve) y reparte el empuje entre los
+propulsores. Los túneles empujan igual a los dos lados, salvo que escribas otro empuje hacia atrás. Sin una plot con
 que ajustarlo es <b>estimado</b>: áreas, coeficientes y empuje por kW son valores típicos, no los de tu barco.
 Opcional, por propulsor: <b>Loss (%)</b> (empuje que se pierde con el casco, los otros propulsores y la corriente que
 entra; típico 10–25 %) y, en los azimutales, <b>No-go (°)</b>: las direcciones hacia las que no debe empujar (p. ej.
@@ -12136,7 +12671,15 @@ dan para todos los propulsores a tope a la vez, el empuje de cada uno baja (empu
 </ul>
 <p>Con las dos cosas, <b>Fit the calculation to the plot</b> ajusta el empuje hasta que el cálculo da la plot; desde
 entonces el widget calcula con el pronóstico real (viento, swell, mar de viento y corriente, cada uno por su lado), cosa
-que una plot no puede hacer.</p>
+que una plot no puede hacer. Un solo factor no cambia la forma de la figura: si el cálculo queda de media a más de 3 kn
+de la plot, la pastilla dice <b>POOR fit</b> — revisa los datos del barco, los propulsores y las condiciones de la plot.
+Un ajuste hecho con una versión anterior del modelo sale OUTDATED: hay que ajustar otra vez.</p>
+<p><b>Save vessel to a file…</b> guarda el barco (datos, plot y ajuste) en un archivo <i>.dpvessel.json</i> que hace el
+widget — para usarlo en otro PC o proyecto, o tener un archivo por barco. <b>Open vessel file…</b> abre uno de esos
+archivos. No se escriben a mano.</p>
+<p>El % del cálculo («estimado») se muestra de 5 en 5 y con «~» (p. ej. «~45 %»): su incertidumbre es de un ±20–30 %,
+y un número a la unidad aparentaría más precisión de la que tiene. Con la plot, el % es (viento ÷ límite)²: exacto en
+el 100 %, aproximado por debajo (las olas y la corriente no crecen exactamente así).</p>
 <h3>En el mapa</h3>
 <p>La línea de color alrededor del barco es la <b>envolvente</b>: el viento máximo que aguanta el DP por cada lado, con
 la corriente y el swell de esta hora, mientras el mar de viento crece con el viento. El punto es el viento de ahora (de
@@ -12164,7 +12707,8 @@ en las horas sin corriente u olas en el pronóstico (la carga quedaría corta); 
 <h3>Rumbo</h3>
 <p>El DP solo se calcula con un rumbo de verdad: el del giro / compás por NMEA, o el escrito en el mapa. El rumbo
 sobre el fondo (COG) no vale: en DP el barco puede estar parado apuntando a cualquier lado. Sin él, la pastilla lo
-dice y no se dibuja nada.</p>
+dice y no se dibuja nada. Un rumbo escrito a mano no caduca nunca: la pastilla dice «manual heading» para que te
+acuerdes de actualizarlo.</p>
 <h3>Avisos</h3>
 <p>Con <b>Notify me when it turns orange or red within the next … hours</b> (ventana DP), el widget mira cada minuto
 esas horas con el rumbo de ahora. Cuando empeora (verde → naranja → rojo) avisa una vez: un mensaje abajo, un pitido y
@@ -14275,6 +14819,17 @@ def dp_bad(u):
     return u is None or u != u or u < 0
 
 
+def dp_pct_text(u, estimated=False):
+    """El % para leerlo. Estimado (sin datos del barco que lo respalden): de 5 en 5 y con «~», porque su
+    incertidumbre es de ±20–30 % y un número a la unidad aparentaría más precisión. Hacia abajo, para que el número
+    no pase un umbral que el color no ha pasado."""
+    if dp_bad(u):
+        return "—"
+    if u > 999:
+        return "> 999 %"
+    return f"~{5 * math.floor(u / 5):.0f} %" if estimated else f"{u:.0f} %"
+
+
 def dp_raw_level(u, warn, alarm):
     """Nivel sin más: «none» si no se pudo calcular; rojo desde el rojo y SIEMPRE desde 100 % (o no aguanta)."""
     if dp_bad(u):
@@ -14290,7 +14845,7 @@ def dp_level(u, c, t=None):
     if lv == "none":
         return lv
     if t is not None:
-        hk = round(t / 3600)
+        hk = (round(t / 3600), hashlib.md5(dp_ckey(c, levels=False).encode()).hexdigest()[:8])   # (y el barco)
         prev = _DP_LAST_LEVEL.get(hk)
         if prev in _DP_RANK and _DP_RANK[prev] > _DP_RANK[lv] and u >= (a if prev == "alarm" else w) - 2:
             lv = prev
@@ -14361,6 +14916,7 @@ def dp_state(st, d, t, hdg):
     out["indeterminate"] = lv == "none"
     out["estimated"] = mode == "model"
     out["fitted"] = mode == "model" and dp_cal_valid(c)
+    out["fit_err"] = float(c.get("cal_err") or 0) if out["fitted"] else None
     out["cal_outdated"] = mode == "model" and bool(c.get("calibrated")) and not dp_cal_valid(c)
     if not out.get("pending"):
         _DP_MEMO[key] = out
@@ -14601,7 +15157,8 @@ def dp_alert_check(app):
     if _DP_RANK[lv] > _DP_RANK[prev[1]]:
         cs = "worst failure" if case == "wcf" else "all thrusters"
         word = "RED" if lv == "alarm" else "ORANGE"
-        pct = "not computable" if dp_bad(u) else "cannot hold" if u == float("inf") else f"{u:.0f} %"
+        pct = "not computable" if dp_bad(u) else "cannot hold" if u == float("inf") else \
+            dp_pct_text(u, c.get("mode", "model") == "model")
         when = "now" if t <= now + 1800 else f"from {local(t, d['off'])}"
         why = []
         if inc:
@@ -14647,7 +15204,7 @@ def dp_cal_sig(c):
     """Firma de lo que se usó para ajustar: el barco (sin el factor) y la plot con sus condiciones. Si cambia algo,
     el ajuste caduca y deja de aplicarse."""
     v = json.loads(json.dumps(c.get("vessel") or {}))
-    return hashlib.md5(json.dumps([v, c.get("plot")], sort_keys=True).encode()).hexdigest()[:12]
+    return hashlib.md5(json.dumps([v, c.get("plot"), DP_MODEL_VER], sort_keys=True).encode()).hexdigest()[:12]
 
 
 def dp_cal_valid(c):
@@ -17145,6 +17702,11 @@ class MapWindow(Frameless):
         sd = dp_state(self.app.st, d, t, hdg_dp)
         if sd is None:
             return
+        try:
+            src_ = self.heading()[1]
+        except Exception:                                     # noqa: BLE001
+            src_ = ""
+        sd["hdg_src"], sd["hdg_used"] = ("manual" if src_ == "manual" else "NMEA"), hdg_dp
         self._dp = sd
         if sd.get("nodata"):
             return
@@ -17323,18 +17885,21 @@ class MapWindow(Frameless):
             l2 = "could not be calculated: check the vessel data"
         else:
             u = sd["u"]
-            l1 = "DP  " + ("> 999 %" if u > 999 else f"{u:.0f} %")
+            l1 = "DP  " + dp_pct_text(u, sd.get("estimated"))
             if sd["case"] == "wcf":
                 case = f"worst failure: {sd['group']} lost" if sd.get("group") else "worst failure"
             else:
                 case = "all thrusters"
-            tags = (["estimated"] if sd.get("estimated") else []) + (["fitted to plot"] if sd.get("fitted") else []) \
-                + (["fit OUTDATED"] if sd.get("cal_outdated") else [])
+            fe = sd.get("fit_err")
+            tags = (["estimated"] if sd.get("estimated") else []) \
+                + ([f"POOR fit to plot (±{fe:.0f} kn)" if fe is not None and fe > DP_FIT_POOR_KN else "fitted to plot"]
+                   if sd.get("fitted") else []) + (["fit OUTDATED"] if sd.get("cal_outdated") else []) \
+                + ([f"manual heading {sd['hdg_used']:03.0f}°"] if sd.get("hdg_src") == "manual" else [])
             if sd.get("mode") == "plot":
                 cond = sd.get("plot_cond", "std")
                 tags.append("plot · " + ("standard conditions" if cond == "std" else "wind only" if cond == "wind"
                                          else f"wind + {float(sd.get('plot_cur') or 0):g} kn current"))
-            l2 = case + ("  ·  " + "  ·  ".join(tags) if tags else "")
+            l2 = case + ("\n\x00" + "\x00".join(tags) if tags else "")     # (las etiquetas se reparten abajo)
             if sd["case"] == "wcf" and sd.get("wcf_incomplete"):
                 l2 += "\nINCOMPLETE: thrusters without a group"
             if sd.get("missing"):
@@ -17355,7 +17920,22 @@ class MapWindow(Frameless):
                     l2 += f"\nmax {sd['lim']:.0f} kn from {cardinal(sd['wind'][1])}"
         f1, f2 = font(TYPE["value"] * k * 1.1, True), font(TYPE["line"] * k * 0.95)
         fm1, fm2 = QFontMetricsF(f1), QFontMetricsF(f2)
-        lines2 = l2.split("\n")
+        maxw = max(M.width() * 0.34, 150 * k)            # (sin meterse debajo del rumbo, arriba en el centro)
+        lines2 = []
+        for ln in l2.split("\n"):
+            if not ln.startswith("\x00"):
+                lines2.append(ln)
+                continue
+            cur = ""
+            for tg in ln[1:].split("\x00"):              # etiquetas: varias por línea mientras quepan
+                cand = tg if not cur else cur + "  ·  " + tg
+                if cur and fm2.horizontalAdvance(cand) > maxw:
+                    lines2.append(cur)
+                    cur = tg
+                else:
+                    cur = cand
+            if cur:
+                lines2.append(cur)
         wdt = max([fm1.horizontalAdvance(l1)] + [fm2.horizontalAdvance(x) for x in lines2]) + 24 * k
         hgt = fm1.height() + fm2.height() * len(lines2) + 12 * k
         r = QRectF(M.left() + 10 * k, M.top() + 10 * k, wdt, hgt)
