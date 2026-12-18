@@ -255,6 +255,22 @@ def plot_tables_from_text():
     assert W.dp_plot_tables("Page 3 of 12\n2026 10 15") == []
 
 
+@test
+def best_heading_and_cause():
+    d = {"wind_series": [(T0, 8.4, 8.0), (T0 + 3600, 8.4, 8.0)],
+         "cur_series": [(T0, (2.91, 13.0), None), (T0 + 3600, (2.91, 13.0), None)],
+         "wave_series": [[T0, 0.3, 200, 10.5, 0.1, 8, 0.3, 202, 10.5, 2.0]] * 1 + [[T0 + 3600, 0.3, 200, 10.5, 0.1, 8, 0.3, 202, 10.5, 2.0]]}
+    c = {"on": True, "vessel": PSV, "mode": "model", "case": "intact"}
+    scan = W._dp_headings_calc(c, d, T0)
+    assert len(scan) == 72
+    h, u = W.dp_best_heading(scan, 284)
+    assert 180 <= h <= 210 and u < 20, f"bow into a 2.9 kn current from SSW must be best ({h}°, {u:.0f} %)"
+    env, _ = W.dp_env_at(d, T0, 284)
+    assert W.dp_cause(PSV, env).startswith("current 2.9 kn on port beam"), W.dp_cause(PSV, env)
+    assert W.dp_side(0) == "ahead" and W.dp_side(90) == "on stbd beam" and W.dp_side(315) == "on port bow"
+    assert W.dp_best_heading([(0, 50), (10, 49), (180, 49.5)], 170)[0] == 180, "near-ties: the one closest to now"
+
+
 def main():
     t0, bad = time.time(), 0
     for fn in RESULTS:

@@ -12283,6 +12283,12 @@ below orange, and the pill and the DP window say so. If something cannot be calc
 number or is negative, a vessel figure that is not valid), it is grey — «could not be calculated» — never green,
 and never red as if it could not hold: red is only for a real calculation that does not hold. Also never below orange in the hours without
 current or waves in the forecast (the load would be short); an hour without wind is left as a gap.</p>
+<h3>When it is orange or red</h3>
+<p>The pill says why first: e.g. «cannot hold at 284°: current 2.9 kn on port beam» (what pushes hardest and from
+which side). Then, if another heading solves it, the <b>best heading</b>: «best: bow to 205° → ~10 %». The widget
+tries every heading (every 5°) with this hour's wind, current and waves; of the near-best ones it picks the one closest
+to yours (less to turn). On the rose it shows as a dashed vessel already turned to it, and a small arrow at the rim.
+If no heading holds, it says «no heading holds · least bad». It is a calculation, not an order: the DPO decides.</p>
 <h3>Heading</h3>
 <p>The DP is worked out with a real heading only: the gyro / compass by NMEA, or the heading typed on the map. The
 course over ground (COG) does not count: on DP the vessel can be stopped pointing anywhere. Without one, the pill
@@ -12727,6 +12733,12 @@ pastilla y la ventana DP lo dicen. Si algo no se puede calcular (un valor del pr
 negativo, un dato del barco que no vale), sale en gris —«could not be calculated»—, nunca en verde, y tampoco en rojo
 como si no aguantara: el rojo es solo para un cálculo de verdad que no aguanta. Tampoco baja del naranja
 en las horas sin corriente u olas en el pronóstico (la carga quedaría corta); una hora sin viento queda como hueco.</p>
+<h3>Cuando está en naranja o rojo</h3>
+<p>La pastilla dice primero por qué: p. ej. «cannot hold at 284°: current 2.9 kn on port beam» (lo que más empuja y por
+qué lado). Después, si otro rumbo lo arregla, el <b>rumbo recomendado</b>: «best: bow to 205° → ~10 %». El widget prueba
+todos los rumbos (cada 5°) con el viento, la corriente y las olas de esa hora; de los casi mejores elige el más cercano
+al tuyo (menos que girar). En la rosa se ve como un barco en raya ya girado a ese rumbo y una flechita en el borde. Si
+ningún rumbo aguanta, dice «no heading holds · least bad». Es un cálculo, no una orden: decide el DPO.</p>
 <h3>Rumbo</h3>
 <p>El DP solo se calcula con un rumbo de verdad: el del giro / compás por NMEA, o el escrito en el mapa. El rumbo
 sobre el fondo (COG) no vale: en DP el barco puede estar parado apuntando a cualquier lado. Sin él, la pastilla lo
@@ -14937,6 +14949,18 @@ def dp_state(st, d, t, hdg):
         lv = "warn"                                      # (peor falla incompleta, o faltan corriente / olas)
     out["level"] = lv
     out["indeterminate"] = lv == "none"
+    out["hdg"] = hdg
+    if lv in ("warn", "alarm") and not dp_bad(out["u"]):  # en naranja o rojo: por qué, y qué rumbo lo arregla
+        if mode == "model":
+            try:
+                out["cause"] = dp_cause(v, env)
+            except Exception:                            # noqa: BLE001
+                out["cause"] = None
+        scan = dp_headings_async(c, d, t)
+        if scan is None:
+            out["pending"] = True                        # (se repinta cuando llegue)
+        else:
+            out["best"] = dp_best_heading(scan, hdg)
     out["estimated"] = mode == "model"
     out["fitted"] = mode == "model" and dp_cal_valid(c)
     out["fit_err"] = float(c.get("cal_err") or 0) if out["fitted"] else None
@@ -15003,6 +15027,109 @@ def _dp_series_calc(c_, d_, h_, hours):
     return out
 
 
+def _dp_headings_calc(c_, d_, t):
+    """El uso del DP en la hora t con la proa a cada rumbo (cada 5°): [(rumbo, %)]. Para el rumbo recomendado."""
+    v_ = dp_vessel_used(c_)
+    case = c_.get("case", "wcf")
+    if c_.get("mode") != "plot" and dp_vessel_check(v_):
+        return []
+    out = []
+    for h in range(0, 360, DP_HEAD_STEP):
+        env, _ = dp_env_at(d_, t, h)
+        w = env.get("wind")
+        if env.get("_invalid") or w is None:
+            return []
+        if c_.get("mode") == "plot":
+            u = dp_plot_utilization(c_["plot"][case], w[0], w[1])
+        else:
+            u = dp_utilization(v_, env, case)[0]
+        if dp_bad(u):
+            return []
+        out.append((h, u))
+    return out
+
+
+def dp_best_heading(scan, hdg):
+    """El rumbo con menos uso; si varios casi empatan (±2 puntos), el más cercano al de ahora (menos que girar).
+    → (rumbo, %) o None."""
+    if not scan:
+        return None
+    umin = min(u for _, u in scan)
+    near = [(h, u) for h, u in scan if u <= umin + 2]
+    return min(near, key=lambda x: abs((x[0] - hdg + 180) % 360 - 180))
+
+
+DP_HEAD_STEP = 5
+_DP_HEAD = {"cache": {}, "want": None, "thread": None}
+
+
+def dp_headings_async(c, d, t):
+    """El barrido de rumbos de la hora t (no depende del rumbo de ahora: girar no lo rehace). None mientras se
+    calcula, en el proceso aparte."""
+    key = (id(d), round(t / 300), dp_ckey(c, levels=False))
+    cache = _DP_HEAD["cache"]
+    if key in cache:
+        return cache[key]
+    if _DP_HEAD["want"] is None or _DP_HEAD["want"][0] != key:
+        dsub = {x: d.get(x) for x in ("wind_series", "cur_series", "wave_series", "wind_z")}
+        _DP_HEAD["want"] = (key, json.loads(json.dumps(c)), dsub, t)
+    th = _DP_HEAD["thread"]
+    if th is None or not th.is_alive():
+        def work():
+            while True:
+                job = _DP_HEAD["want"]
+                if job is None:
+                    return
+                time.sleep(DP_SETTLE_S)                  # (moviendo el cursor: se espera a que pare)
+                if _DP_HEAD["want"] is not job:
+                    continue
+                k_, c_, d_, t_ = job
+                try:
+                    res = dp_call("headings", c_, d_, t_)
+                except Exception:                        # noqa: BLE001
+                    res = []
+                if _DP_HEAD["want"] is job:
+                    if len(cache) > 200:
+                        cache.clear()
+                    cache[k_] = res
+                    _DP_HEAD["want"] = None
+                    return
+        _DP_HEAD["thread"] = threading.Thread(target=work, daemon=True)
+        _DP_HEAD["thread"].start()
+    return None
+
+
+def dp_side(rel):
+    """Por dónde le entra algo al barco (rel = de dónde viene, relativo a la proa; 90 = por estribor), corto."""
+    r = rel % 360
+    a = min(r, 360 - r)
+    if a < 20:
+        return "ahead"
+    if a > 160:
+        return "astern"
+    return f"on {'stbd' if r < 180 else 'port'} {'bow' if a < 60 else 'beam' if a <= 120 else 'quarter'}"
+
+
+def dp_cause(vessel, env):
+    """Qué empuja más al barco ahora (viento, corriente u olas) y por dónde: para decir por qué no aguanta."""
+    g = dp_vessel_geometry(vessel)
+    best, bf = None, -1.0
+    parts = []
+    if env.get("wind"):
+        parts.append(("wind", {"wind": env["wind"]}, f"wind {env['wind'][0]:.0f} kn", env["wind"][1]))
+    if env.get("current"):
+        parts.append(("current", {"current": env["current"]}, f"current {env['current'][0]:.1f} kn",
+                      env["current"][1]))
+    for hs, tp, frm in env.get("waves") or ():
+        parts.append(("waves", {"waves": [(hs, tp, frm)]}, f"waves {hs:.1f} m", frm))
+    for _, e, txt, rel in parts:
+        X, Y, N = dp_env_load(g, e)
+        f = math.hypot(X, Y) + abs(N) / max(g["lpp"] / 2, 1)
+        if f > bf:
+            best, bf = f"{txt} {dp_side(rel)}", f
+    return best
+
+
 def _dp_proc_job(name, args):
     """Un cálculo DP pesado (en el proceso aparte o, si no se puede, aquí mismo). Los mismos números en los dos."""
     if name == "band":
@@ -15016,6 +15143,8 @@ def _dp_proc_job(name, args):
         return dp_calibrate(v, plot, _dp_env_from_spec(spec), case)
     if name == "series":
         return _dp_series_calc(*args)
+    if name == "headings":
+        return _dp_headings_calc(*args)
     return True                                          # («ping»: arrancar el proceso antes de hacer falta)
 
 
@@ -16904,6 +17033,7 @@ class MapWindow(Frameless):
         p = getattr(self, "_ptop", None) or p
         p.save()
         p.setClipPath(clip)
+        self._vl = VL
         if hdg is not None:
             self._paint_vessel(p, cx, cy, hdg, k, VL, bow=False)
         else:                                              # sin rumbo: el punto, bien visible
@@ -16918,6 +17048,7 @@ class MapWindow(Frameless):
         self._paint_forces(p, M, cx, cy, R, VL, forces, k, placed)
         if not rg:
             self._paint_dp_dot(p, k)
+            self._paint_dp_best(p, k)
             self._paint_dp_chip(p, M, k)
         if rg:
             p.setClipPath(clip_top)                          # (rumbo, NOW y GPS van en el bisel)
@@ -17823,6 +17954,7 @@ class MapWindow(Frameless):
         except Exception:                                     # noqa: BLE001
             src_ = ""
         sd["hdg_src"], sd["hdg_used"] = ("manual" if src_ == "manual" else "NMEA"), hdg_dp
+        sd["geo"] = (cx, cy, Rc)
         self._dp = sd
         if sd.get("nodata"):
             return
@@ -17830,7 +17962,8 @@ class MapWindow(Frameless):
             t_ = getattr(self, "_dp_poll", None)              #  cuando esté, sin redibujar el mapa entretanto)
             if t_ is None:
                 t_ = self._dp_poll = QTimer(self, interval=150)
-                t_.timeout.connect(lambda: (_DP_JOB["want"] is None) and (self._dp_poll.stop(), self.update()))
+                t_.timeout.connect(lambda: (_DP_JOB["want"] is None and _DP_HEAD["want"] is None)
+                                   and (self._dp_poll.stop(), self.update()))
             if not t_.isActive():
                 t_.start()
         col = self._dp_col(sd["level"])
@@ -17976,6 +18109,39 @@ class MapWindow(Frameless):
         p.drawText(rr, Qt.AlignCenter, txt)
         p.restore()
 
+    def _paint_dp_best(self, p, k):
+        """En naranja o rojo, si otro rumbo lo arregla: en el borde de la rosa, hacia dónde poner la proa."""
+        sd = getattr(self, "_dp", None)
+        if not sd or self.is_mini() or not sd.get("best") or not sd.get("geo") or dp_bad(sd.get("u")):
+            return
+        h, ub = sd["best"]
+        if abs((h - sd.get("hdg", 0) + 180) % 360 - 180) < 10 or ub >= sd["u"] - 5:
+            return
+        cx, cy, Rc = sd["geo"]
+        col = self._dp_col(dp_raw_level(ub, *dp_thresholds(self.app.st.cfg.get("dp") or {})[:2]))
+        p.save()
+        VL = getattr(self, "_vl", None)
+        if VL:                                            # el barco «fantasma», en raya, ya girado a ese rumbo
+            p.save()
+            p.translate(cx, cy)
+            p.rotate(h)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(qc(COL["bg"], 0.8), 4.0 * k, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(self._hull_path(VL))
+            p.setPen(QPen(qc(col, 0.95), 2.0 * k, Qt.DashLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawPath(self._hull_path(VL))
+            p.drawLine(QPointF(0, -VL * 0.52), QPointF(0, -VL * 0.95))
+            p.restore()
+        a = math.radians(h)                               # y en el borde de la rosa, hacia dónde va la proa
+        r0, r1 = Rc - 22 * k, Rc - 4 * k
+        tip = QPointF(cx + math.sin(a) * r1, cy - math.cos(a) * r1)
+        base = QPointF(cx + math.sin(a) * r0, cy - math.cos(a) * r0)
+        nx, ny = math.cos(a) * 6 * k, math.sin(a) * 6 * k
+        p.setPen(QPen(qc(COL["bg"]), 2.0 * k))
+        p.setBrush(qc(col))
+        p.drawPolygon(QPolygonF([tip, QPointF(base.x() + nx, base.y() + ny), QPointF(base.x() - nx, base.y() - ny)]))
+        p.restore()
+
     def _paint_dp_chip(self, p, M, k):
         """Pastilla arriba a la izquierda: «DP 64 %» y el caso (peor falla / todos), en verde, naranja o rojo; en
         gris si no hay cálculo (sin rumbo de verdad, sin datos), diciendo por qué."""
@@ -18006,6 +18172,16 @@ class MapWindow(Frameless):
                 case = f"worst failure: {sd['group']} lost" if sd.get("group") else "worst failure"
             else:
                 case = "all thrusters"
+            head = []                                     # lo primero en rojo / naranja: por qué y cómo arreglarlo
+            if u >= 100:
+                head.append(f"cannot hold at {sd.get('hdg', 0):03.0f}°" + (f": {sd['cause']}" if sd.get("cause") else ""))
+            elif sd.get("cause"):
+                head.append(f"main load: {sd['cause']}")
+            b = sd.get("best")
+            best_shown = bool(b and abs((b[0] - sd.get("hdg", 0) + 180) % 360 - 180) >= 10 and b[1] < u - 5)
+            if best_shown:
+                head.append(f"{'best' if b[1] < 100 else 'no heading holds · least bad'}: bow to {b[0]:03.0f}° → "
+                            f"{dp_pct_text(b[1], sd.get('estimated'))}")
             fe = sd.get("fit_err")
             tags = (["estimated"] if sd.get("estimated") else []) \
                 + ([f"POOR fit to plot (±{fe:.0f} kn)" if fe is not None and fe > DP_FIT_POOR_KN else "fitted to plot"]
@@ -18015,7 +18191,7 @@ class MapWindow(Frameless):
                 cond = sd.get("plot_cond", "std")
                 tags.append("plot · " + ("standard conditions" if cond == "std" else "wind only" if cond == "wind"
                                          else f"wind + {float(sd.get('plot_cur') or 0):g} kn current"))
-            l2 = case + ("\n\x00" + "\x00".join(tags) if tags else "")     # (las etiquetas se reparten abajo)
+            l2 = "\n".join(head + [case]) + ("\n\x00" + "\x00".join(tags) if tags else "")   # (etiquetas: abajo)
             if sd["case"] == "wcf" and sd.get("wcf_incomplete"):
                 l2 += "\nINCOMPLETE: thrusters without a group"
             if sd.get("missing"):
@@ -18029,9 +18205,11 @@ class MapWindow(Frameless):
             elif sd.get("env") and not any(v >= 1 for _, v in sd["env"]):
                 l2 += "\ncannot hold even without wind"
             elif sd.get("lim") is not None and sd.get("wind"):
-                if sd.get("lim_lo", 0) >= 0.5:
-                    l2 += (f"\nholds only from {sd['lim_lo']:.0f} to {sd['lim']:.0f} kn from {cardinal(sd['wind'][1])}"
-                           "\n(less wind: the current / waves win)")
+                if sd.get("lim_lo", 0) >= 0.5 and best_shown:
+                    pass                                  # (el rumbo recomendado es lo útil; la franja, en la figura)
+                elif sd.get("lim_lo", 0) >= 0.5:
+                    l2 += (f"\n(would hold only with {sd['lim_lo']:.0f}–{sd['lim']:.0f} kn of wind from "
+                           f"{cardinal(sd['wind'][1])})")
                 else:
                     l2 += f"\nmax {sd['lim']:.0f} kn from {cardinal(sd['wind'][1])}"
         f1, f2 = font(TYPE["value"] * k * 1.1, True), font(TYPE["line"] * k * 0.95)
@@ -18040,7 +18218,15 @@ class MapWindow(Frameless):
         lines2 = []
         for ln in l2.split("\n"):
             if not ln.startswith("\x00"):
-                lines2.append(ln)
+                cur = ""                                  # (una línea larga se parte por palabras)
+                for wd in ln.split(" "):
+                    cand = wd if not cur else cur + " " + wd
+                    if cur and fm2.horizontalAdvance(cand) > maxw:
+                        lines2.append(cur)
+                        cur = "  " + wd
+                    else:
+                        cur = cand
+                lines2.append(cur)
                 continue
             cur = ""
             for tg in ln[1:].split("\x00"):              # etiquetas: varias por línea mientras quepan
