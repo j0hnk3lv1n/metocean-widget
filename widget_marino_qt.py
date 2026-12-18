@@ -29,6 +29,7 @@ import socket
 import subprocess
 import sys
 import threading
+import atexit
 import time
 import urllib.parse
 import urllib.request
@@ -103,6 +104,9 @@ def early_no_console():
     widget (doble clic en el .py), se esconde al instante y el widget se relanza sin consola."""
     if FROZEN or os.name != "nt" or "--console" in sys.argv or os.environ.get("WIDGET_MARINO_CHILD"):
         return
+    import multiprocessing as _mp
+    if _mp.parent_process() is not None:             # (el proceso de cálculo del DP: nada que relanzar)
+        return
     if os.path.basename(sys.executable or "").lower() != "python.exe":
         return
     try:
@@ -156,7 +160,10 @@ def _fatal_startup(exc_type, exc, tb):
 
 
 sys.excepthook = _fatal_startup
-if sys.stderr is None or os.environ.get("WIDGET_MARINO_CHILD"):          # sin consola: desde el primer instante,
+import multiprocessing as _mp_early
+_DP_CALC_PROCESS = _mp_early.parent_process() is not None    # (el proceso de cálculo del DP: nada en el log al nacer)
+if (sys.stderr is None or os.environ.get("WIDGET_MARINO_CHILD")) and not _DP_CALC_PROCESS:   # sin consola: desde
+
     try:                                                                 # también un cierre brusco queda en el log
         _early_log = open(LOG_FILE, "a", encoding="utf-8")
         _early_log.write(f"\n--- {APP_NAME} starting {datetime.now():%Y-%m-%d %H:%M:%S} · Python "
@@ -4575,9 +4582,20 @@ def dp_holds(vessel, env, case="intact"):
     for failed in fails:
         pf = dp_power_factor(ths, failed, pmax)
         modes = sorted(dp_modes(ths, failed), key=lambda m_: -sum(m_[0].values()))      # (con timones primero)
-        if not any(_dp_max_extra(ths, (0.0, 0.0, 0.0), load, failed, on, az, pf)[0] > 1.0 for on, az in modes):
+        hk = (failed, len(ths), len(modes))              # (el modo que sirvió la última vez, primero: casi siempre
+        h = _DP_MODE_HINT.get(hk, 0)                     #  vuelve a servir; el resultado es el mismo, solo antes)
+        order = ([h] if h < len(modes) else []) + [i for i in range(len(modes)) if i != h]
+        for i in order:
+            on, az = modes[i]
+            if _dp_max_extra(ths, (0.0, 0.0, 0.0), load, failed, on, az, pf)[0] > 1.0:
+                _DP_MODE_HINT[hk] = i
+                break
+        else:
             return False
     return True
+
+
+_DP_MODE_HINT = {}
 
 
 DP_SCAN_KN = 3.0
@@ -6410,9 +6428,8 @@ class Chart(QWidget):
         uso con el rumbo de ahora. Solo si hay un barco DP."""
         hdg = dp_heading(self.app)
         ser = dp_series(self.st, d, hdg)
-        if ser is None:                                       # (se está calculando: se mira otra vez enseguida)
-            QTimer.singleShot(400, self.update)
-            return
+        if ser is None or _DP_SER["want"] is not None:        # (se está calculando, o solo están las horas de cerca:
+            QTimer.singleShot(400, self.update)               #  se mira otra vez enseguida)
         if not ser:
             return
         c = self.st.cfg.get("dp") or {}
@@ -11213,6 +11230,12 @@ class DpDialog(Dialog):
                 "Still «estimated»: the fit only adjusts the thrust, not the wind, current or wave loads." + poor)
 
     @staticmethod
+    def env_spec(plot):
+        """Las condiciones de la plot, como descripción que se puede mandar al proceso de cálculo."""
+        cond, cur = plot.get("cond", "std"), plot.get("current_kn")
+        return ("std", cur) if cond == "std" else ("cur", cur) if cond == "cur" else ("wind", None)
+
+    @staticmethod
     def env_of(plot):
         """Las condiciones de la plot, para el cálculo (dp_limits)."""
         cond, cur = plot.get("cond", "std"), plot.get("current_kn")
@@ -11237,14 +11260,15 @@ class DpDialog(Dialog):
             try:
                 vv = dp_vessel_used(c)
                 eo = self.env_of(c["plot"])
+                spec = self.env_spec(c["plot"])
                 est = dp_vessel_geometry(vv)["estimated"]
                 self._job = job = {"res": None}
 
                 def work():                               # (en otro hilo: escribir no se traba)
                     try:
+                        ei = dp_call("limits", vv, spec, "intact", 15, 10)
+                        ew = dp_call("limits", vv, spec, "wcf", 15, 10) if vv.get("thrusters") else []
                         with _dp_bg():
-                            ei = dp_limits(vv, eo, "intact", step=15, iters=10)
-                            ew = dp_limits(vv, eo, "wcf", step=15, iters=10) if vv.get("thrusters") else []
                             if ew and not any(x >= 1 for _, x in ew):     # (qué pérdida deja al barco sin poder)
                                 for fl in dp_scenarios(vv, "wcf")[0]:
                                     lost = dp_lost(vv["thrusters"], fl)
@@ -11332,12 +11356,11 @@ class DpDialog(Dialog):
             return
         c["calibrated"] = None
         job = {"res": None}
-        vv, pl, eo = c["vessel"], c["plot"][key], self.env_of(c["plot"])
+        vv, pl, spec = c["vessel"], c["plot"][key], self.env_spec(c["plot"])
 
-        def work():                                       # (en otro hilo: unos segundos sin trabar la ventana)
+        def work():                                       # (en el proceso de cálculo: sin trabar la ventana)
             try:
-                with _dp_bg():
-                    job["res"] = dp_calibrate(vv, pl, eo, key)
+                job["res"] = dp_call("calibrate", vv, pl, spec, key)
             except Exception as ex:                       # noqa: BLE001
                 job["res"] = ex
         self.cal_b.setEnabled(False)
@@ -14942,6 +14965,97 @@ class _dp_bg:
             sys.setswitchinterval(_DP_BUSY["iv"])
 
 
+DP_SETTLE_S = 0.25                              # se calcula cuando el rumbo / el cursor llevan esto quietos
+_DP_POOL = {"ex": None, "off": False, "lock": threading.Lock()}
+
+
+def _dp_env_from_spec(spec):
+    """El entorno de una envolvente a partir de una descripción que se puede mandar a otro proceso."""
+    kind = spec[0]
+    if kind == "grow":
+        return dp_grow_env(spec[1])
+    if kind == "std":
+        return dp_std_env(spec[1])
+    if kind == "cur":
+        cur = spec[1]
+        return lambda d, v: {"wind": (v, d), "current": (cur or 0.0, d), "waves": []}
+    return lambda d, v: {"wind": (v, d), "waves": []}
+
+
+def _dp_series_calc(c_, d_, h_, hours):
+    """El uso del DP en esas horas, con el rumbo h_: [(t, %, ¿incompleto?)]. (Lo calcula el proceso aparte.)"""
+    out = []
+    v_ = dp_vessel_used(c_)
+    case = c_.get("case", "wcf")
+    v_bad = c_.get("mode") != "plot" and dp_vessel_check(v_)
+    for t in hours:
+        env, _ = dp_env_at(d_, t, h_)
+        if env.get("_invalid") or v_bad:                 # (datos que no sirven: sin calcular, en gris)
+            out.append((t, float("nan"), True))
+            continue
+        w = env.get("wind")
+        if w is None:                                    # (sin viento esa hora: hueco, nunca verde)
+            continue
+        if c_.get("mode") == "plot":
+            out.append((t, dp_plot_utilization(c_["plot"][case], w[0], w[1]), False))
+        else:
+            out.append((t, dp_utilization(v_, env, case)[0], bool(env.get("_missing"))))
+    return out
+
+
+def _dp_proc_job(name, args):
+    """Un cálculo DP pesado (en el proceso aparte o, si no se puede, aquí mismo). Los mismos números en los dos."""
+    if name == "band":
+        v, spec, case, step, iters = args
+        return dp_limits_band(v, _dp_env_from_spec(spec), case, step=step, iters=iters)
+    if name == "limits":
+        v, spec, case, step, iters = args
+        return dp_limits(v, _dp_env_from_spec(spec), case, step=step, iters=iters)
+    if name == "calibrate":
+        v, plot, spec, case = args
+        return dp_calibrate(v, plot, _dp_env_from_spec(spec), case)
+    if name == "series":
+        return _dp_series_calc(*args)
+    return True                                          # («ping»: arrancar el proceso antes de hacer falta)
+
+
+def _dp_pool():
+    """El proceso de cálculo del DP: no comparte el intérprete con la pantalla, así que calcular no la traba."""
+    if _DP_POOL["off"]:
+        return None
+    with _DP_POOL["lock"]:
+        if _DP_POOL["ex"] is None:
+            try:
+                import concurrent.futures as cf
+                import multiprocessing
+                n = 2 if (os.cpu_count() or 2) >= 4 else 1
+                _DP_POOL["ex"] = cf.ProcessPoolExecutor(max_workers=n, mp_context=multiprocessing.get_context("spawn"))
+                atexit.register(lambda: _DP_POOL["ex"] and _DP_POOL["ex"].shutdown(wait=False, cancel_futures=True))
+            except Exception as e:                       # noqa: BLE001
+                print("dp process: not available:", e)
+                _DP_POOL["off"] = True
+                return None
+    return _DP_POOL["ex"]
+
+
+def dp_call(name, *args, timeout=600):
+    """Hace un cálculo DP pesado en el proceso aparte; si ese proceso no está o falla, aquí, en este hilo (con
+    el mismo código: el resultado no cambia, solo dónde se hace)."""
+    ex = _dp_pool()
+    if ex is not None:
+        try:
+            return ex.submit(_dp_proc_job, name, args).result(timeout=timeout)
+        except Exception as e:                           # noqa: BLE001
+            print("dp process failed, calculating here:", repr(e))
+            _DP_POOL["off"] = True
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except Exception:                            # noqa: BLE001
+                pass
+    with _dp_bg():
+        return _dp_proc_job(name, args)
+
+
 _DP_ENV = {}                                    # envolventes ya calculadas (relativas a proa)
 _DP_JOB = {"want": None, "thread": None, "last": None}
 
@@ -14954,7 +15068,7 @@ def dp_env_async(key, vessel, env, case, cfg=None):
         _DP_JOB["last"] = (cfg, _DP_ENV[key])
         return _DP_ENV[key], True
     if _DP_JOB["want"] is None or _DP_JOB["want"][0] != key:   # (la misma ya en marcha: no se vuelve a empezar)
-        _DP_JOB["want"] = (key, json.loads(json.dumps(vessel)), dict(env), case)
+        _DP_JOB["want"] = (key, json.loads(json.dumps(vessel)), dict(env), case, cfg)
     th = _DP_JOB["thread"]
     if th is None or not th.is_alive():
         def work():
@@ -14962,10 +15076,20 @@ def dp_env_async(key, vessel, env, case, cfg=None):
                 job = _DP_JOB["want"]
                 if job is None:
                     return
-                k_, v_, e_, c_ = job
+                k_, v_, e_, c_ = job[:4]
+                time.sleep(DP_SETTLE_S)                # (girando el rumbo / moviendo el cursor: se espera a que pare)
+                if _DP_JOB["want"] is not job:
+                    continue
                 try:
-                    with _dp_bg():
-                        rel = dp_limits_band(v_, dp_grow_env(e_), c_, step=15, iters=11)
+                    cfg_ = job[4] if len(job) > 4 else None
+                    last_ = _DP_JOB["last"]
+                    if cfg_ and not (last_ and last_[0] == cfg_):   # sin una de antes de este barco y sitio: primero
+                        coarse = dp_call("band", v_, ("grow", e_), c_, 30, 11)   # una rápida cada 30°, que se ve
+                        if _DP_JOB["want"] is job:                  # como provisional (gris, «updating»)
+                            _DP_JOB["last"] = (cfg_, coarse)
+                    if _DP_JOB["want"] is not job:
+                        continue
+                    rel = dp_call("band", v_, ("grow", e_), c_, 15, 11)
                 except Exception:                      # noqa: BLE001
                     rel = []
                 if len(_DP_ENV) > 300:
@@ -14987,7 +15111,7 @@ def dp_env_async(key, vessel, env, case, cfg=None):
 
 
 
-_DP_SER = {"rev": 0, "cache": {}, "want": None, "thread": None}
+_DP_SER = {"rev": 0, "cache": {}, "want": None, "thread": None, "partial": set()}
 
 
 _DP_REF = {}
@@ -15010,8 +15134,7 @@ def dp_ref_max(c):
 
         def work():
             try:
-                with _dp_bg():
-                    lim = dp_limits(v, dp_std_env(), case, step=15, iters=9)
+                lim = dp_call("limits", v, ("std", None), case, 15, 9)
                 _DP_REF[key] = max([x for _, x in lim] + [20.0])
             except Exception:                          # noqa: BLE001
                 _DP_REF[key] = 60.0
@@ -15051,7 +15174,9 @@ def dp_series(st, d, hdg):
         return []
     key = (id(d), round(hdg), dp_ckey(c, levels=False))
     cache = _DP_SER["cache"]
-    if key in cache:
+    if key in cache and key not in _DP_SER["partial"]:
+        return cache[key]
+    if key in cache:                                     # (las horas de cerca ya están; el resto, en camino)
         return cache[key]
     if _DP_SER["want"] is None or _DP_SER["want"][0] != key:   # (la misma ya en marcha: no se vuelve a empezar)
         _DP_SER["want"] = (key, d, hdg, json.loads(json.dumps(c)))
@@ -15063,37 +15188,28 @@ def dp_series(st, d, hdg):
                 if job is None:
                     return
                 k_, d_, h_, c_ = job
+                time.sleep(DP_SETTLE_S)                # (girando el rumbo: se espera a que pare)
+                if _DP_SER["want"] is not job:
+                    continue
                 out = []
                 try:
-                    v_ = dp_vessel_used(c_)
-                    case = c_.get("case", "wcf")
-                    v_bad = c_.get("mode") != "plot" and dp_vessel_check(v_)
-                    bg = _dp_bg()
-                    bg.__enter__()
-                    for t in sorted({r[0] for r in d_["wind_series"]}):
-                        env, _ = dp_env_at(d_, t, h_)
-                        if env.get("_invalid") or v_bad:  # (datos que no sirven: sin calcular, en gris)
-                            out.append((t, float("nan"), True))
-                            continue
-                        w = env.get("wind")
-                        if w is None:                     # (sin viento esa hora: hueco, nunca verde)
-                            continue
-                        if c_.get("mode") == "plot":
-                            u = dp_plot_utilization(c_["plot"][case], w[0], w[1])
-                            inc = False
-                        else:
-                            u = dp_utilization(v_, env, case)[0]
-                            inc = bool(env.get("_missing"))
-                        out.append((t, u, inc))
-                        time.sleep(0.002)                 # (la interfaz, primero)
-                        if _DP_SER["want"] is not job:    # (ya se pide otra cosa: se deja esta)
-                            break
+                    dsub = {x: d_.get(x) for x in ("wind_series", "cur_series", "wave_series", "wind_z")}
+                    hours = sorted({r[0] for r in d_["wind_series"]})
+                    now = time.time()                  # primero las horas de cerca (las de los avisos y las que se
+                    near = [t for t in hours if now - 6 * 3600 <= t <= now + 48 * 3600]   # ven al abrir)
+                    rest = [t for t in hours if t not in set(near)]
+                    out = dp_call("series", c_, dsub, h_, near)
+                    if near and rest and _DP_SER["want"] is job:
+                        cache[k_] = sorted(out)        # (parcial: la banda las pinta ya; el resto, enseguida)
+                        _DP_SER["partial"].add(k_)
+                        _DP_SER["rev"] += 1
+                    if _DP_SER["want"] is not job:
+                        continue
+                    out = sorted(out + (dp_call("series", c_, dsub, h_, rest) if rest else []))
                 except Exception:                      # noqa: BLE001
                     out = []
-                finally:
-                    if "bg" in locals():
-                        bg.__exit__()
                 if _DP_SER["want"] is job:
+                    _DP_SER["partial"].discard(k_)
                     if len(cache) > 20:
                         cache.clear()
                     cache[k_] = out
@@ -22673,6 +22789,8 @@ class App(AppWindow, AppData, AppView, AppMenu, AppObs, AppDtn, AppUdp):
         self._dp_alert = None                            # (último nivel avisado)
         self._dp_alert_t = QTimer(interval=60000, timeout=lambda: dp_alert_tick(self))    # (avisos DP: cada minuto)
         self._dp_alert_t.start()
+        QTimer.singleShot(2500, lambda: dp_conf(self.st) is not None and threading.Thread(   # (el proceso de cálculo
+            target=lambda: dp_call("ping"), daemon=True).start())                         #  DP, listo antes)
         self.gps, self.gps_listener, self.gps_err = None, None, ""
         self.inst, self.aux, self.aux_err = Instruments(), {}, {}      # lo medido a bordo y sus entradas
         self.strip = None
@@ -22996,4 +23114,6 @@ def main():
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()                     # (el .exe: el proceso de cálculo del DP arranca aquí)
     main()
