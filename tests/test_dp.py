@@ -93,8 +93,10 @@ def envelope_is_100_percent():
     for case in ("intact", "wcf"):
         for d, x in W.dp_limits(PSV, W.dp_std_env(), case, step=30, iters=11):
             if 0 < x < 120:
-                u = W.dp_utilization(PSV, W.dp_std_env()(d, x), case)[0]
-                assert abs(u - 100) < 3, f"at the limit ({case}, {d}°, {x} kn) the use must be ~100 % (is {u:.1f})"
+                u = W.dp_utilization(PSV, W.dp_std_env()(d, x), case)[0]       # (el límite se redondea hacia
+                u2 = W.dp_utilization(PSV, W.dp_std_env()(d, x + 0.15), case)[0]   #  dentro: aguanta en él, y
+                assert u < 100 <= u2 + 1, f"at the limit ({case}, {d}°, {x} kn) the use must be just under 100 % " \
+                    f"(is {u:.1f}; +0.15 kn: {u2:.1f})"                                #  0.1 kn más ya no)
 
 
 @test
@@ -271,15 +273,224 @@ def best_heading_and_cause():
     assert W.dp_best_heading([(0, 50), (10, 49), (180, 49.5)], 170)[0] == 180, "near-ties: the one closest to now"
 
 
+# ------------------------------------------------------------------------------- auditoría V1.6 (una por punto)
+class _St:
+    def __init__(self, dp):
+        self.cfg = {"dp": dp}
+
+
+def _flat(t, wind=(20, 90), cur=(0.5, 0.0), wave=(1.0, 8.0, 90), n=3):
+    """Datos sencillos, iguales a cada hora: viento (kn, de dónde), corriente (kn, hacia dónde), ola total."""
+    hs, tp, dr = wave
+    return {"wind_series": [(t + i * 3600, wind[0], wind[1], None) for i in range(n)],
+            "cur_series": [(t + i * 3600, cur, None) for i in range(n)],
+            "wave_series": [[t + i * 3600, hs, dr, tp, None, None, None, None, None, None] for i in range(n)]}
+
+
+@test
+def a21_dtn_waves_keep_wind_sea_period():
+    F = {"rows": [{"t": T0 + i * 3600, "w10": [0, 10, 12], "w50": [0, 12, 14], "cur": [0, 0.5], "sea": [2.05, 0, 14, 3],
+                   "ww": [2, 90, 5], "sw": [0.4, 0, 14]} for i in range(3)]}
+    ser = W.dtn_series(F)
+    assert len(ser["wave"][0]) == 10, "DTN wave rows must have the same 10 fields as the model's"
+    d = {"wind_series": ser["wind"], "cur_series": ser["cur"], "wave_series": ser["wave"]}
+    env, _ = W.dp_env_at(d, T0 + 1800, 0)
+    assert (2.0, 5.0, 90.0) in [tuple(round(x, 3) for x in w) for w in env["waves"]], env["waves"]
+    assert not env.get("_derived"), "nothing is missing: the wind sea must not be rebuilt from the total"
+
+
+@test
+def a22_dp_wind_does_not_depend_on_display_height():
+    base = dict(_flat(T0), wind=(20, 90, None), now=T0 + 1800)
+    base["wind_upper"] = {"z": 100, "time": [r[0] for r in base["wind_series"]], "speed": [30.0] * 3}
+    got = []
+    for z in (10, 50):
+        d = W.apply_wind_height(copy.deepcopy(base), z)
+        got.append(W.dp_env_at(d, T0 + 1800, 0)[0]["wind"][0])
+    assert abs(got[0] - 20) < 1e-9 and abs(got[1] - 20) < 1e-9, f"DP wind must stay the 10 m one (is {got})"
+    F = {"rows": [{"t": T0 + i * 3600, "w10": [90, 22, 30], "w50": [90, 29.5, 35], "cur": [0, 0.5],
+                   "sea": [1, 90, 8, 1.8], "ww": [1, 90, 5], "sw": [0.2, 90, 12]} for i in range(3)]}
+    d = W.dtn_overlay(dict(_flat(T0), now=T0 + 1800, wind=(20, 90, None)), F, "dtn", z=50)
+    assert abs(W.dp_env_at(d, T0 + 1800, 0)[0]["wind"][0] - 22) < 1e-9, "DTN at 50 m: DP uses DTN's own 10 m wind"
+
+
+@test
+def a23_power_after_losing_a_group():
+    v = {"type": "supply", "loa": 60, "beam": 14, "draft": 5, "power_kw_max": 1000, "thrusters": [
+        {"name": "A1", "kind": "azimuth", "x": -25, "y": 0, "power_kw": 500, "thrust_kn": 75, "group": "A"},
+        {"name": "A2", "kind": "azimuth", "x": 25, "y": 0, "power_kw": 500, "thrust_kn": 75, "group": "A"},
+        {"name": "B1", "kind": "azimuth", "x": -22, "y": 0, "power_kw": 500, "thrust_kn": 75, "group": "B"},
+        {"name": "B2", "kind": "azimuth", "x": 22, "y": 0, "power_kw": 500, "thrust_kn": 75, "group": "B"}]}
+    env = {"wind": (25, 90), "waves": []}
+    u_auto = W.dp_utilization(v, env, "wcf")[0]
+    u_500 = W.dp_utilization(dict(v, power_kw_wcf=500), env, "wcf")[0]
+    u_1000 = W.dp_utilization(dict(v, power_kw_wcf={"A": 1000, "B": 1000}), env, "wcf")[0]
+    assert math.isfinite(u_500) and abs(u_auto - u_500) < 1e-6, \
+        f"empty: generation split equally (two groups: half) ({u_auto}, {u_500})"
+    assert u_500 > u_1000 * 1.3, f"less power after the failure must mean more use ({u_500:.1f} vs {u_1000:.1f})"
+    assert W.dp_power_assumed(v, "wcf") and not W.dp_power_assumed(dict(v, power_kw_wcf=500), "wcf")
+    assert W.dp_parse_pwcf("PS=4000, SB=3500") == {"PS": 4000.0, "SB": 3500.0} and W.dp_parse_pwcf("900") == 900.0
+
+
+@test
+def a24_rose_keeps_every_plot_point():
+    plot = [[a, 40.0] for a in range(0, 360, 15)]
+    plot[1] = [15, 10.0]
+    st = _St({"on": True, "mode": "plot", "case": "wcf", "plot": {"wcf": plot}})
+    sd = W.dp_state(st, _flat(T0, wind=(15, 15)), T0 + 1800, 0.0)
+    assert sd["u"] > 200 and abs(sd["lim"] - 10) < 1e-9, f"limit at 15° is 10 kn (pill {sd['u']:.0f} %, {sd['lim']})"
+    assert (15.0, 10.0) in [(round(a, 3), round(x, 3)) for a, x in sd["env"]], "the 10 kn notch must be drawn"
+
+
+@test
+def a25_envelope_never_invents_a_zone():
+    eo = W.dp_grow_env({"wind": (0, 0), "current": (4, 90), "waves": []})
+    b = W.dp_limits_band(SYM, eo, "intact", step=15, iters=11, refine=True)
+    ch = 0
+    for (d0, _, h0), (d1, _, h1) in zip(b, b[1:] + b[:1]):
+        if (h0 > 0) != (h1 > 0):
+            ch += 1
+            assert (d1 - d0) % 360 <= W.DP_REFINE_DEG + 1e-6, f"holds/does not hold must be found to ~1° ({d0}→{d1})"
+            assert W.dp_band_at(b, (d0 + (d1 - d0) % 360 / 2) % 360) == (0.0, 0.0), "no band between them"
+    assert ch >= 2, "this case has directions that never hold"
+    draw = W.dp_env_draw(b, 0, 2)
+    for (a0, v0), (a1, v1) in zip(draw, draw[1:]):
+        if v0 == 0 and v1 > 0:
+            assert a0 == a1, "next to a direction that never holds, the curve must step, not ramp"
+
+
+@test
+def a31_turning_wind_is_checked_between_hours():
+    d = _flat(T0)
+    d["wind_series"][1] = (T0 + 3600, 20, 180, None)            # 90° → 180° → 90°
+    tt = W.dp_series_times(d, [T0, T0 + 3600, T0 + 7200])
+    assert T0 + 1800 in tt and T0 + 900 in tt and len(tt) == 3 + 2 * 3, tt
+    assert W.dp_series_times(_flat(T0), [T0, T0 + 3600]) == [T0, T0 + 3600], "steady: only the forecast hours"
+
+
+@test
+def a32_hours_without_wind_stay_a_gap():
+    d = _flat(T0, n=6)
+    for i in (2, 3, 4):
+        d["wind_series"][i] = (T0 + i * 3600, None, None, None)
+    c = {"on": True, "mode": "plot", "case": "wcf", "plot": {"wcf": [[a, 40.0] for a in range(0, 360, 15)]}}
+    ser = W._dp_series_calc(c, d, 0.0, [T0 + i * 3600 for i in range(6)])
+    assert [r[0] for r in ser if r[2] is None] == [T0 + i * 3600 for i in (2, 3, 4)], ser
+    for i in (2, 3, 4):                                           # (sin velocidad pero con dirección: igual)
+        d["wind_series"][i] = (T0 + i * 3600, None, 90, None)
+    ser = W._dp_series_calc(c, d, 0.0, [T0 + i * 3600 + 1800 for i in range(5)])
+    assert [r[0] for r in ser if r[2] is None] == [T0 + i * 3600 + 1800 for i in (1, 2, 3, 4)], ser
+
+
+@test
+def a33_recommended_heading_must_hold():
+    scan = [(0, 140.0), (10, 100.5), (20, 99.2)] + [(h, 300.0) for h in range(30, 360, 10)]
+    assert W.dp_best_heading(scan, 0) == (20, 99.2), "a heading that holds beats one that turns less"
+    assert W.dp_best_heading([(0, 81.0), (10, 79.5), (20, 79.0)], 0, 50, 80)[0] == 10, "never a worse colour"
+
+
+@test
+def a41_a42_astern_zero_and_single_direction():
+    assert W.dp_thruster_limits({"kind": "main", "thrust_kn": 100, "reverse_kn": 0})[2] == 0.0
+    th = {"kind": "azimuth", "thrust_kn": 100, "x": 0, "y": 0, "forbidden": [[1, 359]]}
+    pcs = W.dp_az_pieces(th)
+    cap = lambda dn: max(W._dp_max_extra([th], (0, 0, 0), dn, frozenset(), {}, {id(th): p})[0] for p in pcs)  # noqa
+    assert abs(cap((-1, 0, 0)) - 100) < 1e-6 and cap((1, 0, 0)) <= 1e-9 and cap((0, 1, 0)) <= 1e-9
+
+
+@test
+def a51_total_and_parts_must_agree():
+    d = _flat(T0, wave=(4.0, 10.0, 0))
+    for r in d["wave_series"]:
+        r[4:10] = [0.2, 90, 0.2, 180, 12.0, 5.0]
+    env, _ = W.dp_env_at(d, T0 + 1800, 0)
+    assert env.get("_wave_mismatch") and abs(math.hypot(*[w[0] for w in env["waves"]]) - 4.0) < 1e-6, env
+    st = _St({"on": True, "vessel": SYM, "mode": "model", "case": "intact"})
+    W._DP_POOL["off"] = True
+    sd = W.dp_state(st, d, T0 + 1800, 0.0)
+    assert sd["level"] != "ok" and sd.get("wave_mismatch"), "uncertain waves: never green"
+
+
+@test
+def a52_a53_today_period_and_inward_rounding():
+    ws = (0.3, 1.5, 0.0)
+    e = W.dp_grow_env({"wind": (10, 0), "windsea": ws, "waves": [ws]})(0, 10)
+    assert (0.3, 1.5, 0.0) in [tuple(round(x, 6) for x in w) for w in e["waves"]], e["waves"]
+    orig = W.dp_holds
+    try:
+        W.dp_holds = lambda v, e, c: 3.04 <= e["wind"][0] <= 9.09
+        (d, lo, hi), = W.dp_limits_band({}, lambda d, x: {"wind": (x, d)}, step=360)
+        assert lo == 3.1 and hi == 9.0, f"rounded inwards (3.1–9.0), is {lo}–{hi}"
+    finally:
+        W.dp_holds = orig
+
+
+@test
+def a71_a73_band_resumes_and_errors_are_not_results():
+    W._DP_POOL["off"] = True
+    c = {"on": True, "mode": "plot", "case": "wcf", "plot": {"wcf": [[a, 40.0] for a in range(0, 360, 15)]}}
+    st, d = _St(c), _flat(time.time() - 3600, n=4)
+    key = (id(d), 0, W.dp_ckey(c, levels=False))
+    W._DP_SER["cache"][key] = [(d["wind_series"][0][0], 10.0, False)]
+    W._DP_SER["partial"].add(key)
+    W._DP_SER["want"] = None
+    assert W.dp_series(st, d, 0.0) is not None and W._DP_SER["want"] is not None, "partial: must be resumed"
+    for _ in range(100):
+        if key not in W._DP_SER["partial"]:
+            break
+        time.sleep(0.05)
+    assert len(W.dp_series(st, d, 0.0)) == 4, "the whole band once resumed"
+    orig = W.dp_call
+    try:
+        def boom(*a, **k):
+            raise RuntimeError("test")
+        W.dp_call = boom
+        k2 = ("t", 1)
+        assert W.dp_env_async(k2, SYM, {"wind": (10, 0)}, "intact")[1] is False
+        for _ in range(100):
+            if k2 in W._DP_ENV:
+                break
+            time.sleep(0.05)
+        assert W.dp_env_async(k2, SYM, {"wind": (10, 0)}, "intact") == ("error", True), "an error is its own state"
+    finally:
+        W.dp_call = orig
+
+
+@test
+def a74_vessel_values_from_files():
+    v = copy.deepcopy(SYM)
+    v["thrusters"][0]["x"] = None
+    v["thrusters"][1]["thrust_kn"] = "150"
+    n = W.dp_vessel_norm(v)
+    assert W.dp_vessel_check(n) is None and math.isfinite(W.dp_utilization(n, {"wind": (30, 90)}, "wcf")[0])
+    bad = copy.deepcopy(SYM)
+    bad["thrusters"][0]["group"] = ["A"]
+    assert "group" in (W.dp_vessel_check(bad) or "")
+    bad = copy.deepcopy(SYM)
+    bad["thrusters"][2]["rudder_lift"] = NAN
+    assert "rudder" in (W.dp_vessel_check(bad) or "")
+
+
+@test
+def a6_fit_factor_limited_and_checked():
+    v = copy.deepcopy(SYM)
+    for th in v["thrusters"]:
+        th["thrust_kn"] = th["power_kw"] * 0.15
+    plot = [[a, 70.0] for a in range(0, 360, 30)]                 # (imposible: pide mucho más empuje)
+    f, err, det = W.dp_calibrate(v, plot, W.dp_std_env(), "intact")
+    assert f <= 1.0 + 1e-9 and det["at_cap"] and det["documented"], (f, det)
+    assert det["cases"]["intact"]["mean"] == err and "over" in det["cases"]["intact"]
+
+
 def main():
     t0, bad = time.time(), 0
     for fn in RESULTS:
         try:
             fn()
             print(f"OK    {fn.__name__}")
-        except AssertionError as e:
+        except Exception as e:                       # noqa: BLE001  (también un error: falla esa regla)
             bad += 1
-            print(f"FAIL  {fn.__name__}: {e}")
+            print(f"FAIL  {fn.__name__}: {type(e).__name__ if not isinstance(e, AssertionError) else ''} {e}")
     print(f"\n{len(RESULTS) - bad}/{len(RESULTS)} OK in {time.time() - t0:.1f} s")
     return 1 if bad else 0
 
