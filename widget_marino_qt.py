@@ -5918,7 +5918,7 @@ COLOR_PRESETS = ["#4dd0c8", "#26c6da", "#5aa9ff", "#7986cb", "#b388ff", "#f48fb1
 
 
 # ============================================================ ayuda y autor ===
-APP_VERSION = "1.1"
+APP_VERSION = "1.7"
 APP_AUTHOR = "John Urrecheaga"
 APP_COMPANY = "Gaeaquatic"
 
