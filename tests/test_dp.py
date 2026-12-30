@@ -12,12 +12,16 @@ import time
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-spec = importlib.util.spec_from_file_location("wmq", os.path.join(ROOT, "widget_marino_qt.py"))
+# El script a probar: el del repositorio, o el que se pase (python test_dp.py Metocean_widget_V1.9.py)
+SCRIPT = next((a for a in sys.argv[1:] if a.endswith(".py")), os.path.join(ROOT, "widget_marino_qt.py"))
+spec = importlib.util.spec_from_file_location("wmq", SCRIPT)
 W = importlib.util.module_from_spec(spec)
 sys.modules["wmq"] = W
 spec.loader.exec_module(W)
 
-PSV = json.load(open(os.path.join(ROOT, "examples", "dp_example_psv.json"), encoding="utf-8"))
+_psv = next(p_ for p_ in (os.path.join(ROOT, "examples", "dp_example_psv.json"), os.path.join(HERE, "dp_example_psv.json"))
+            if os.path.exists(p_))
+PSV = json.load(open(_psv, encoding="utf-8"))
 SYM = {"type": "supply", "loa": 80, "beam": 18, "draft": 6, "thrusters": [
     {"name": "BT1", "kind": "tunnel", "x": 33, "y": 0, "power_kw": 900, "group": "A"},
     {"name": "BT2", "kind": "tunnel", "x": 31, "y": 0, "power_kw": 900, "group": "B"},
