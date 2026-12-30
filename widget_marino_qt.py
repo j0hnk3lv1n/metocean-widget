@@ -5976,7 +5976,7 @@ COLOR_PRESETS = ["#4dd0c8", "#26c6da", "#5aa9ff", "#7986cb", "#b388ff", "#f48fb1
 
 
 # ============================================================ ayuda y autor ===
-APP_VERSION = "1.10"
+APP_VERSION = "1.11"
 APP_AUTHOR = "John Urrecheaga"
 APP_COMPANY = "Gaeaquatic"
 
@@ -12605,15 +12605,18 @@ hold, that direction is worked out too. Its limits are rounded inwards.<br>
 <b>Heading.</b> The DP takes the gyro / compass straight from the NMEA input (it does not need the map open); an old
 heading (no news for a while) does not count, and the COG never replaces it; a typed heading that is not a number
 does not count either. The DP band is worked out for cells of 0.1° of heading, and each one covers the whole cell:
-it takes the worst of its edges (with a plot, the lowest limit inside it), so a heading inside the same cell can never
-hide a warning. When the heading moves to another cell, the old band is shown faded until the new one is ready, and
+with a plot it takes the lowest limit inside the cell, exactly, so a heading inside the same cell cannot hide a
+warning; with the vessel model it takes the worst of the two edges and the centre, a close sample but not a strict
+bound. With a plot, the moments the cell's edges pass each plot direction are also checked. When the heading moves to another cell, the old band is shown faded until the new one is ready, and
 the warnings always check «now» with the exact calculation of the pill.<br>
 <b>Up to date.</b> The rose and the recommended heading belong to their inputs (wind, current, each sea): when one of
 them changes by more than about 0.1 kn of current, 0.5 kn of wind, 2°, 0.05 m or 0.5 s, they are worked out again;
 until then the old rose is grey with no «max X kn», and the recommended heading is checked against the conditions of
-now every time it is drawn (if it no longer holds, it is taken away). Inside one of those steps the rose is still
-checked: the «max» (and «from») the pill would write must hold with the exact conditions of now, and must not
-contradict the %; if not, it is taken away, the rose turns grey and is worked out again for the exact conditions.
+now every time it is drawn (if it no longer holds, it is taken away). Each rose belongs to the conditions of one minute: one worked out
+for almost the same conditions is shown as current only after it has been checked point by point with this minute's
+(it must hold at the «from», 0 too, and at the «up to» of every direction); until then it is grey. The next minute is
+checked ahead of time. The «max» and «from» the pill writes are also checked with the conditions of this very instant
+and must not contradict the %; if not, they are taken away and the rose turns grey.
 Between two calculated directions the limit written on the pill has 0.1 kn taken off and a «≈». Limits are written
 with one decimal, «max» rounded down and «from» rounded up. The warnings also say when the wind forecast has ended,
 starts later than now, or does not reach the hours asked for.<br>
@@ -13095,14 +13098,18 @@ esa dirección también se calcula. Sus límites se redondean hacia dentro.<br>
 (sin noticias hace rato) no vale, y el COG nunca lo sustituye. La banda DP es la del rumbo exacto (a 0.1°): al cambiar
 de rumbo, la de antes se ve atenuada hasta que está la nueva, y los avisos comprueban siempre «ahora» con el cálculo
 exacto de la pastilla. Un rumbo escrito que no es un número tampoco vale. La banda se calcula por celdas de 0.1° de
-rumbo y cada una cubre toda su celda (lo peor de sus bordes; con plot, el límite más bajo dentro): otro rumbo de la
-misma celda nunca puede esconder un aviso.<br>
+rumbo y cada una cubre toda su celda: con plot, el límite más bajo dentro de la celda, exacto, así que otro rumbo de
+la misma celda no puede esconder un aviso; con el modelo del barco, lo peor de los dos bordes y el centro, una muestra
+cercana pero no una cota estricta. Con plot se miran también los instantes en que los bordes de la celda pasan por
+cada dirección de la plot.<br>
 <b>Al día.</b> La rosa y el rumbo recomendado son los de sus entradas (viento, corriente, cada mar): cuando una cambia
 más de unos 0.1 kn de corriente, 0.5 kn de viento, 2°, 0.05 m o 0.5 s, se vuelven a calcular; mientras, la rosa de
 antes sale en gris sin «max X kn», y el rumbo recomendado se comprueba con las condiciones de ahora cada vez que se
-dibuja (si ya no vale, se quita). Dentro de uno de esos escalones la rosa también se comprueba: el «max» (y el
-«desde») que escribiría la pastilla tiene que aguantar con las condiciones exactas de ahora y no contradecir el %; si
-no, se quita, la rosa pasa a gris y se calcula para las condiciones exactas. Entre dos direcciones calculadas, el
+dibuja (si ya no vale, se quita). Cada rosa es la de las condiciones de un minuto: una calculada para condiciones
+casi iguales se da por vigente solo después de comprobarla punto por punto con las de este minuto (tiene que aguantar
+en el «desde», también 0, y en el «hasta» de cada dirección); mientras, en gris. El minuto siguiente se comprueba por
+adelantado. El «max» y el «desde» de la pastilla se comprueban además con las condiciones de este mismo instante y no
+pueden contradecir el %; si no, se quitan y la rosa pasa a gris. Entre dos direcciones calculadas, el
 límite de la pastilla lleva 0.1 kn menos y un «≈». Los límites se escriben con un decimal, «max» hacia abajo y «desde»
 hacia arriba. Los avisos dicen también si el pronóstico de viento se acabó, empieza más tarde que ahora o no llega a
 las horas pedidas.<br>
@@ -15502,8 +15509,8 @@ def dp_env_verify(vessel, env, case, rdir, lim, lim_lo, u):
         eo = dp_grow_env(e_)
         if lim > 0 and not dp_holds(vessel, eo(rdir, lim), case):
             return False
-        if lim_lo > 0 and not dp_holds(vessel, eo(rdir, lim_lo), case):
-            return False
+        if lim > 0 and not dp_holds(vessel, eo(rdir, max(0.0, lim_lo)), case):   # (también «desde 0»: con el
+            return False                                                       #  viento ya bajo, ¿aguanta?)
     return True
 
 
@@ -15633,18 +15640,39 @@ def dp_state(st, d, t, hdg):
         out["power_status"] = dp_power_status(v, case)     # (potencia tras la falla: escrita, supuesta o nada)
         out["power_assumed"] = out["power_status"] != "known"
         out["waves_derived"] = bool(env.get("_derived"))
+        # La rosa es la de las condiciones de UN MINUTO (las de su comienzo): se calcula para ellas (xkey) o se
+        # reutiliza la de su escalón (ekey, unas casi iguales) SOLO después de comprobarla punto por punto con ellas
+        # (dp_band_verify, en el proceso de cálculo); mientras, provisional (gris, sin «max»). La del minuto
+        # siguiente se comprueba por adelantado: el pronóstico ya dice cómo será.
         ck_ = dp_ckey(c, levels=False)
-        ekey = ("env", _dp_env_qsig(env), ck_)             # la envolvente: por escalones de sus entradas (DP_Q), para
-        xkey = ("envx", ekey[1], _dp_env_sig(env), ck_)    #  no rehacerla a cada minuto; o la de las entradas exactas
         cfg_ = (ck_, d.get("pos"))
-        exact_ = xkey in _DP_ENV
-        rel, fresh = dp_env_async(xkey if exact_ else ekey, v, env, case, cfg_)
+        tm = math.floor(t / 60) * 60
+
+        def keys(tt):
+            e_ = env if tt == t else dp_env_at(d, tt, hdg)[0]
+            q_ = _dp_env_qsig(e_)
+            return e_, ("env", q_, ck_), ("envx", q_, _dp_env_sig(e_), ck_)
+        env_r, ekey, xkey = keys(tm)
+        base = _DP_ENV.get(ekey)
+        base = base if isinstance(base, list) and base else None
+        exact_ = isinstance(_DP_ENV.get(xkey), list)
+        if exact_ or xkey in _DP_ENV:
+            rel, fresh = dp_env_async(xkey, v, env_r, case, cfg_, alias=ekey)
+        elif base is not None and xkey not in _DP_VER["failed"]:
+            dp_env_verify_async(xkey, base, v, env_r, case)
+            rel, fresh = base, False
+            out["env_checking"] = True
+        else:
+            rel, fresh = dp_env_async(xkey, v, env_r, case, cfg_, alias=ekey)
         if rel == "error":
             out["env_error"], rel = True, None
         out["pending"] = not fresh
-        out["env_exact"] = exact_
-        if exact_ and fresh and rel:                       # (la de las entradas exactas pasa a ser la de su escalón)
-            _DP_ENV[ekey] = rel
+        out["env_exact"] = fresh
+        if fresh and rel and not out.get("env_error"):
+            env_n, ekey_n, xkey_n = keys(tm + 60)          # (el minuto siguiente, por adelantado)
+            b_n = _DP_ENV.get(ekey_n)
+            if isinstance(b_n, list) and b_n and xkey_n not in _DP_ENV:
+                dp_env_verify_async(xkey_n, b_n, v, env_n, case, front=False)
     out["stale"] = not fresh                             # (la de antes, del mismo barco: atenuada, «updating…»)
     out["env"] = dp_env_draw(rel, hdg, 2) if rel else []
     out["env_lo"] = dp_env_draw(rel, hdg, 1) if rel and any(x[1] > 0 for x in rel) else []
@@ -15654,11 +15682,11 @@ def dp_state(st, d, t, hdg):
         out["lim"] = dp_band_at(rel, wind[1])[1] if rel and fresh else None
         out["lim_approx"] = bool(rel) and not any(abs(((r[0] - wind[1] + 180) % 360) - 180) < 1e-9 for r in rel)
     out["lim_lo"] = dp_band_at(rel, wind[1])[0] if rel and fresh and out["env_lo"] else 0.0
-    if mode == "model" and rel and fresh and not out.get("env_exact") and \
+    if mode == "model" and rel and fresh and \
             not dp_env_verify(v, env, case, wind[1], out["lim"], out["lim_lo"], out["u"]):
-        out.update(lim=None, lim_lo=0.0, stale=True, pending=True, env_unverified=True)   # (la de unas entradas
-        dp_env_async(xkey, v, env, case, cfg_)            #  casi iguales no vale para las de ahora: provisional, sin
-        #  «max», y se calcula la de las entradas exactas)
+        out.update(lim=None, lim_lo=0.0, stale=True, pending=True, env_unverified=True)   # (lo que escribiría la
+        _DP_VER["failed"][xkey] = time.time()             #  pastilla no vale con las condiciones de ESTE instante:
+        dp_env_async(xkey, v, env_r, case, cfg_, alias=ekey)   #  sin «max», gris, y la rosa exacta del minuto)
     lv = dp_level(out["u"], c, t)
     out["floor_warn"] = bool(out.get("wcf_incomplete") or (mode == "model" and (
         miss or env.get("_wave_mismatch") or out.get("power_assumed"))))        # (en modo plot, las olas y la
@@ -15762,7 +15790,8 @@ def _dp_series_calc(c_, d_, h_, hours):
             lim_ = dp_plot_limit_min(pl_, (w[1] - DP_HDG_HALF) % 360, (w[1] + DP_HDG_HALF) % 360)
             u_ = 100.0 * (w[0] / lim_) ** 2 if math.isfinite(lim_) and lim_ > 0 else float("nan")
             out.append((t, u_, False))
-        else:                                            # (con el modelo, el peor de los dos bordes y el centro)
+        else:                                            # (con el modelo, el peor de los dos bordes y el centro:
+                                                         #  una muestra, no una cota estricta)
             u_ = max((dp_utilization_env(v_, dp_env_rotate(env, dh), case)[0]
                       for dh in (-DP_HDG_HALF, 0.0, DP_HDG_HALF)), key=lambda x: (not (x <= x), x))
             out.append((t, u_, bool(env.get("_missing") or env.get("_wave_mismatch") or p_assumed)))
@@ -15771,7 +15800,7 @@ def _dp_series_calc(c_, d_, h_, hours):
 
 DP_STEP_S = 900            # la banda y los avisos: el DP cada 15 min en todo el pronóstico…
 DP_HDG_CELL = 0.1          # …con el rumbo por celdas de 0.1° (como un giro); cada serie vale para TODA su celda:
-DP_HDG_HALF = DP_HDG_CELL / 2   #  lo peor entre sus bordes, para que otro rumbo de la celda no esconda nada
+DP_HDG_HALF = DP_HDG_CELL / 2   #  con plot, exacto (el límite más bajo de la celda); con el modelo, muestreado
 
 
 def dp_series_times(d, c=None, hdg=None):
@@ -15779,7 +15808,8 @@ def dp_series_times(d, c=None, hdg=None):
     viento, de la corriente y de las olas (un pico de olas entre dos horas de viento cuenta), más uno cada 15 min
     en todo el pronóstico; y en modo plot, también el instante en que el viento relativo pasa por cada dirección de
     la plot (ahí están sus mínimos: entre dos de ellas el límite cambia en línea recta). Lo que dure menos de 15 min
-    (y no sea uno de esos) puede no verse."""
+    (y no sea uno de esos) puede no verse. Con la celda de rumbo (±DP_HDG_HALF), también los instantes en que sus
+    bordes pasan por cada punto de la plot: ahí cambia el límite de la celda."""
     ws = list(dp_wind10(d))                              # (el viento del DP: el de 10 m)
     if not ws:
         return []
@@ -15798,7 +15828,8 @@ def dp_series_times(d, c=None, hdg=None):
     out = sorted(tt)
     if c and c.get("mode") == "plot" and hdg is not None:
         plot = (c.get("plot") or {}).get(c.get("case", "wcf")) or []
-        pdirs = sorted({float(a) % 360 for a, _ in plot})
+        pdirs = sorted({(float(a) + e_) % 360 for a, _ in plot             # (cada punto de la plot, y también
+                        for e_ in (-DP_HDG_HALF, 0.0, DP_HDG_HALF)})       #  cuando lo cruzan los bordes de la celda)
         dser = [(r[0], r[2]) for r in ws if r[2] is not None]
         extra = []
         for a, b in zip(out, out[1:]):
@@ -15931,6 +15962,9 @@ def dp_cause(vessel, env):
 
 def _dp_proc_job(name, args):
     """Un cálculo DP pesado (en el proceso aparte o, si no se puede, aquí mismo). Los mismos números en los dos."""
+    if name == "verify":
+        v, rel, env, case = args
+        return dp_band_verify(v, rel, env, case)
     if name == "band":
         v, spec, case, step, iters = args[:5]
         ref = args[5] if len(args) > 5 else True          # (la provisional, rápida y en gris: sin afinar)
@@ -15993,7 +16027,7 @@ _DP_ENV = {}                                    # envolventes ya calculadas (rel
 _DP_JOB = {"want": None, "thread": None, "last": None}
 
 
-def dp_env_async(key, vessel, env, case, cfg=None):
+def dp_env_async(key, vessel, env, case, cfg=None, alias=None):
     """La envolvente tarda (un problema lineal por dirección y paso): se calcula en otro hilo. Mientras, la última
     que hubo, pero SOLO si es del mismo barco y la misma configuración (cfg); se marca como vieja para pintarla
     atenuada. → (envolvente relativa o None, ¿es la de ahora?)"""
@@ -16010,7 +16044,7 @@ def dp_env_async(key, vessel, env, case, cfg=None):
     same_cell = (w_ is not None and key[0] == "envx" and w_[0][0] == "envx" and w_[0][1] == key[1]
                  and w_[0][3] == key[3])               # (una exacta del mismo escalón ya en marcha: se deja acabar;
     if (w_ is None or w_[0] != key) and not same_cell:  #  si no, con entradas que cambian a cada segundo no
-        _DP_JOB["want"] = (key, json.loads(json.dumps(vessel)), dict(env), case, cfg)   #  acabaría nunca)
+        _DP_JOB["want"] = (key, json.loads(json.dumps(vessel)), dict(env), case, cfg, alias)   #  acabaría nunca)
     th = _DP_JOB["thread"]
     if th is None or not th.is_alive():
         def work():
@@ -16038,6 +16072,8 @@ def dp_env_async(key, vessel, env, case, cfg=None):
                 if len(_DP_ENV) > 300:
                     _DP_ENV.clear()
                 _DP_ENV[k_] = rel
+                if len(job) > 5 and job[5] and not (isinstance(rel, tuple) and rel[0] == "error"):
+                    _DP_ENV[job[5]] = rel                # (y pasa a ser la de su escalón: la base que se verifica)
                 if _DP_JOB["want"] is job:
                     _DP_JOB["want"] = None
                     return
@@ -16052,6 +16088,56 @@ def dp_env_async(key, vessel, env, case, cfg=None):
             same = False
     return (last[1] if same else None), False
 
+
+
+_DP_VER = {"queue": [], "thread": None, "failed": {}, "busy": None}
+
+
+def dp_band_verify(vessel, rel, env, case):
+    """¿Vale la rosa «rel» (calculada para unas entradas casi iguales) para el entorno «env»? Punto por punto: en
+    cada dirección calculada que aguanta, tiene que aguantar en su «desde» (también si es 0) y en su «hasta», con
+    cada hipótesis de olas. Lo que antes no aguantaba y ahora sí no estorba (la rosa sigue siendo prudente)."""
+    for e_ in dp_env_variants(env):
+        eo = dp_grow_env(e_)
+        for dr, lo, hi in rel:
+            if hi > 0 and not (dp_holds(vessel, eo(dr, lo), case) and dp_holds(vessel, eo(dr, hi), case)):
+                return False
+    return True
+
+
+def dp_env_verify_async(xkey, base, vessel, env, case, front=True):
+    """Pone en cola la comprobación de una rosa reutilizada (dp_band_verify) en el proceso de cálculo. Si vale, se
+    guarda como la de esas entradas exactas (xkey); si no, se anota y dp_state pide la rosa exacta. front=False: la
+    del minuto siguiente, por adelantado, detrás de la de ahora."""
+    q = _DP_VER["queue"]
+    if xkey in _DP_ENV or xkey in _DP_VER["failed"] or _DP_VER["busy"] == xkey or any(j[0] == xkey for j in q):
+        return
+    job = (xkey, base, json.loads(json.dumps(vessel)), dict(env), case)
+    if front:
+        q.insert(0, job)
+    else:
+        q.append(job)
+    del q[6:]                                            # (lo de hace rato ya no hace falta)
+    th = _DP_VER["thread"]
+    if th is None or not th.is_alive():
+        def work():
+            while _DP_VER["queue"]:
+                k_, b_, v_, e_, c_ = _DP_VER["queue"].pop(0)
+                _DP_VER["busy"] = k_
+                try:
+                    ok_ = dp_call("verify", v_, b_, e_, c_)
+                except Exception as ex:                 # noqa: BLE001
+                    print("dp envelope check:", repr(ex))
+                    ok_ = False
+                if ok_:
+                    _DP_ENV[k_] = b_
+                else:
+                    if len(_DP_VER["failed"]) > 200:
+                        _DP_VER["failed"].clear()
+                    _DP_VER["failed"][k_] = time.time()
+                _DP_VER["busy"] = None
+        _DP_VER["thread"] = threading.Thread(target=work, daemon=True)
+        _DP_VER["thread"].start()
 
 
 _DP_SER = {"rev": 0, "cache": {}, "want": None, "thread": None, "partial": set(), "err": {}, "shown": None}
@@ -16108,10 +16194,21 @@ def dp_wind_chart_update(app):
 
 
 def dp_heading(app):
-    """El rumbo con el que se calcula el DP: solo un rumbo de verdad, el del giro / compás (NMEA, reciente) o el
-    manual, según el interruptor GPS | MAN del mapa. Se lee del instrumento directamente: no hace falta que el mapa
-    se haya abierto. El rumbo sobre el fondo (COG) NO vale: en DP el barco puede estar parado apuntando a cualquier
-    lado; un rumbo NMEA caducado (más de INST_FRESH_S) tampoco."""
+    """El rumbo con el que se calcula el DP (ver dp_heading_src)."""
+    return dp_heading_src(app)[0]
+
+
+def dp_heading_src(app):
+    """(rumbo, de dónde): solo un rumbo de verdad, el del giro / compás (NMEA, reciente) o el manual, según el
+    interruptor GPS | MAN del mapa. Se lee del instrumento directamente: no hace falta que el mapa se haya abierto.
+    El rumbo sobre el fondo (COG) NO vale: en DP el barco puede estar parado apuntando a cualquier lado; un rumbo
+    NMEA caducado (más de INST_FRESH_S) tampoco. «manual», «NMEA» o «NMEA (manual not set)»: en MAN sin rumbo
+    escrito se usa el giro, como el mapa, pero se dice."""
+    h_, why = _dp_heading_raw(app)
+    return h_, why
+
+
+def _dp_heading_raw(app):
     c = app.st.cfg
     man = c.get("map_hdg_manual")
     mode = c.get("map_hdg_mode")
@@ -16121,11 +16218,12 @@ def dp_heading(app):
         try:                                             #  lo es —NaN, texto— no da un rumbo: «sin rumbo», gris)
             h = float(man)
         except (TypeError, ValueError):
-            return None
-        return h % 360 if math.isfinite(h) else None
+            return None, "manual"
+        return (h % 360 if math.isfinite(h) else None), "manual"
     inst = getattr(app, "inst", None)
     h = inst._get("hdg", time.time()) if inst is not None else None
-    return float(h) % 360 if h is not None and _fin(h) else None
+    src = "NMEA (manual not set)" if mode == "manual" else "NMEA"
+    return (float(h) % 360 if h is not None and _fin(h) else None), src
 
 
 def dp_series(st, d, hdg):
@@ -18853,18 +18951,14 @@ class MapWindow(Frameless):
         if self.is_mini() or not d or dp_conf(self.app.st) is None:
             return
         t = self.time_shown()[0]
-        hdg_dp = dp_heading(self.app)                         # (solo giro/NMEA o manual; el COG no vale)
+        hdg_dp, hsrc_ = dp_heading_src(self.app)              # (solo giro/NMEA o manual; el COG no vale)
         if hdg_dp is None:
             self._dp = {"noheading": True, "level": "none", "case": (self.app.st.cfg.get("dp") or {}).get("case")}
             return
         sd = dp_state(self.app.st, d, t, hdg_dp)
         if sd is None:
             return
-        try:
-            src_ = self.heading()[1]
-        except Exception:                                     # noqa: BLE001
-            src_ = ""
-        sd["hdg_src"], sd["hdg_used"] = ("manual" if src_ == "manual" else "NMEA"), hdg_dp
+        sd["hdg_src"], sd["hdg_used"] = hsrc_, hdg_dp
         sd["geo"] = (cx, cy, Rc)
         self._dp = sd
         if sd.get("nodata"):
@@ -19101,7 +19195,9 @@ class MapWindow(Frameless):
                 + ([(f"POOR fit to plot (holds up to {sd['fit_over']:.0f} kn more)" if sd.get("fit_over", 0) >= 1
                      else f"POOR fit to plot (±{fe:.0f} kn)") if sd.get("fit_poor") else "fitted to plot"]
                    if sd.get("fitted") else []) + (["fit OUTDATED"] if sd.get("cal_outdated") else []) \
-                + ([f"manual heading {sd['hdg_used']:03.0f}°"] if sd.get("hdg_src") == "manual" else []) \
+                + ([f"manual heading {sd['hdg_used']:03.0f}°"] if sd.get("hdg_src") == "manual" else
+                   [f"heading from gyro {sd['hdg_used']:03.0f}° (manual not set)"]
+                   if sd.get("hdg_src") == "NMEA (manual not set)" else []) \
                 + ({"assumed": ["power after failure assumed (equal split)"],
                     "unknown": ["power after failure unknown (full power used)"]}.get(sd.get("power_status"), []))
             if sd.get("mode") == "plot":

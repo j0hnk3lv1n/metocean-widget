@@ -935,6 +935,80 @@ def d07_limits_written_inwards():
     assert W.dp_plot_utilization(pl, float(W.dp_kn_down(10.6)), 0) <= 100.0
 
 
+# ------------------------------------------------------------------------------ auditoría V1.10 (una por punto)
+def _wait(cond, secs=90):
+    for _ in range(int(secs / 0.05)):
+        if cond():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@test
+def e01_reused_rose_from_zero_is_checked_point_by_point():
+    W._DP_POOL["off"] = True
+    c = {"on": True, "vessel": TWO_AZ, "mode": "model", "case": "intact", "warn": 99.9, "alarm": 100}
+    d1 = _flat(T0, wind=(10.0, 90), cur=(2.11, 90.0), wave=(0.0, 0.0, 0))
+    d2 = _flat(T0, wind=(10.0, 90), cur=(2.14, 90.0), wave=(0.0, 0.0, 0))
+    e1, e2 = W.dp_env_at(d1, T0 + 1800, 0.0)[0], W.dp_env_at(d2, T0 + 1800, 0.0)[0]
+    assert W._dp_env_qsig(e1) == W._dp_env_qsig(e2), "the case must be inside one cell"
+    b1 = W._dp_proc_job("band", (TWO_AZ, ("grow", e1), "intact", 15, 11))
+    b2 = W._dp_proc_job("band", (TWO_AZ, ("grow", e2), "intact", 15, 11))
+    assert W.dp_band_verify(TWO_AZ, b1, e1, "intact") and not W.dp_band_verify(TWO_AZ, b1, e2, "intact"), \
+        "the old rose is right for its own conditions and wrong for the new ones (other directions too)"
+    ck = W.dp_ckey(c, levels=False)
+    W._DP_ENV[("env", W._dp_env_qsig(e2), ck)] = b1
+    st = _St(c)
+    sd = W.dp_state(st, d2, T0 + 1800, 0.0)
+    assert sd["u"] < 100 and (sd.get("stale") or sd.get("lim") is None), \
+        f"old rose from 0 kn shown as current (lo {sd.get('lim_lo')}, max {sd.get('lim')}, u {sd['u']:.1f} %)"
+    xk = ("envx", W._dp_env_qsig(e2), W._dp_env_sig(e2), ck)
+
+    def done():
+        W._DP_MEMO.clear()
+        s_ = W.dp_state(st, d2, T0 + 1800, 0.0)
+        return not s_.get("stale") and s_.get("lim") is not None
+    assert _wait(done), "the exact rose must arrive"
+    sd = W.dp_state(st, d2, T0 + 1800, 0.0)
+    lo_new = W.dp_band_at(b2, 90)[0]
+    assert abs(sd["lim_lo"] - lo_new) < 0.05 and lo_new > 4, f"now «from {lo_new:.1f} kn» (shown {sd['lim_lo']})"
+    assert isinstance(W._DP_ENV.get(xk), list)
+
+
+@test
+def e02_cell_edge_crossing_is_sampled():
+    now = time.time()
+    t0 = math.floor(now / 900) * 900
+    c = {"on": True, "mode": "plot", "case": "intact", "warn": 99.9, "alarm": 100, "notify": True, "notify_h": 3,
+         "plot": {"intact": _plot_notch(lo=10.0, hi=40.0)}}
+    d = {"wind_series": [(t0, 9.955, 14.90, None), (t0 + 3600, 10.085, 15.24, None)], "cur_series": [],
+         "wave_series": [], "off": 0}
+    tt = W.dp_series_times(d, c, 0.0)
+    ser = W._dp_series_calc(c, d, 0.0, tt)
+    mx = max(u for _, u, _ in ser if u is not None)
+    assert mx > 100.2, f"heading 0.049° meets the 15° minimum at ~t0+1578 s: the cell must see > 100 % (max {mx:.2f})"
+    st = _St(c)
+    st.data = d
+    W._DP_SER["cache"][(id(d), 0.0, W.dp_ckey(c, levels=False))] = ser
+    a = _App()
+    a.st = st
+    a.st.cfg.update(map_hdg_mode="manual", map_hdg_manual=0.049)
+    a._dp_alert = None
+    said = _say_capture(lambda: W.dp_alert_check(a))
+    assert any("DP RED" in m for m in said), said
+
+
+@test
+def e03_manual_without_value_says_gyro():
+    a = _App()
+    a.st = _St({})
+    a.st.cfg.update(map_hdg_mode="manual", map_hdg_manual=None)
+    a.inst = type("I", (), {"_get": lambda self, k, now: 123.4})()
+    assert W.dp_heading_src(a) == (123.4, "NMEA (manual not set)")
+    a.st.cfg["map_hdg_mode"] = "auto"
+    assert W.dp_heading_src(a) == (123.4, "NMEA")
+
+
 def main():
     t0, bad = time.time(), 0
     for fn in RESULTS:
