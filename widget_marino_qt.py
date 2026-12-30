@@ -1782,7 +1782,7 @@ def wind_ratio_series(d, z_target):
 def apply_wind_height(d, z):
     """Pasa el viento (ahora y serie, medio y rachas) de 10 m a z metros. La dirección no cambia.
     Guarda antes el viento a 10 m (wind10_series): la escala Beaufort es siempre a 10 m."""
-    d["wind10_series"] = [(r[0], r[1]) for r in d.get("wind_series") or []]
+    d["wind10_series"] = [(r[0], r[1], r[2]) for r in d.get("wind_series") or []]   # (t, kn, de dónde)
     if z == 10 or not d.get("wind_series"):
         return d
     f = wind_ratio_series(d, z)
@@ -3913,7 +3913,7 @@ def dtn_series(F, z=10):
             "cur": [(r["t"], (r["cur"][0], r["cur"][1]), None) for r in rows],
             "wave": [(r["t"], r["sea"][0], r["sea"][1], r["sea"][2], r["ww"][0], r["ww"][1],
                       r["sw"][0], r["sw"][1], r["sw"][2], r["ww"][2]) for r in rows],   # (los 10 campos de
-            "wind10": [(r["t"], r["w10"][1]) for r in rows]}                            #  wave_series, como el modelo)
+            "wind10": [(r["t"], r["w10"][1], r["w10"][0]) for r in rows]}   # (t, kn, de dónde) a 10 m
 
 
 def dtn_overlay(d, F, src="dtn", compare=False, z=10):
@@ -4103,7 +4103,7 @@ DP_REVERSE = {"tunnel": 1.0, "main": 0.60}            # empuje hacia atrás / al
                                                        # (un túnel no tiene «adelante»: igual a los dos lados)
 DP_DYN = 1.25              # factor dinámico de DNV-ST-0111 (nivel 1) sobre viento, corriente y olas: cubre rachas
                            # y movimientos que un cálculo estático no ve
-DP_MODEL_VER = 3           # cambia si cambia el modelo: los ajustes a la plot hechos con otro modelo caducan
+DP_MODEL_VER = 4           # cambia si cambia el modelo: los ajustes a la plot hechos con otro modelo caducan
 DP_FIT_POOR_KN = 3.0       # ajuste a la plot «pobre» si la diferencia media pasa de esto
 
 
@@ -4156,32 +4156,33 @@ def dp_power_spec(vessel):
     return {"max": vessel.get("power_kw_max"), "wcf": vessel.get("power_kw_wcf"), "groups": dp_groups(vessel)}
 
 
-def _pnum(x):
+def _pkw(x):
+    """Un dato de potencia: None si no está (o no es un número), si no el número (0 incluido: 0 es «nada»)."""
     try:
         x = float(x)
     except (TypeError, ValueError):
-        return 0.0
-    return x if math.isfinite(x) and x > 0 else 0.0
+        return None
+    return x if math.isfinite(x) and x >= 0 else None
 
 
 def dp_power_avail(spec, failed):
-    """(kW que dan los generadores en ese escenario o 0 = sin límite, ¿supuesto?). Perder un grupo de redundancia
+    """(kW que dan los generadores en ese escenario, o None = sin límite; ¿supuesto?). Perder un grupo de redundancia
     suele llevarse también sus generadores (su cuadro): la potencia que queda es la escrita para ese grupo o para
-    cualquiera; si no se escribió y hay límite con todo, se supone repartida por igual entre los grupos (con dos
-    grupos, la mitad) y se dice. Perder un propulsor suelto no quita generadores."""
+    cualquiera (0 = no queda nada); si no se escribió y hay límite con todo, se supone repartida por igual entre los
+    grupos (con dos grupos, la mitad) y se dice. Perder un propulsor suelto no quita generadores."""
     if not isinstance(spec, dict):                       # (un número: la potencia con todo, como antes)
-        return _pnum(spec), False
-    pmax = _pnum(spec.get("max"))
+        return (_pkw(spec) or None), False
+    pmax = _pkw(spec.get("max")) or None                 # (0 / vacío con todo: sin límite escrito)
     grp = next(iter(failed)) if failed else None
     if grp is None or isinstance(grp, tuple):
         return pmax, False
     w = spec.get("wcf")
     if isinstance(w, dict):
         for k_, x in w.items():
-            if str(k_) == str(grp) and _pnum(x):
-                return _pnum(x), False
-    elif _pnum(w):
-        return _pnum(w), False
+            if str(k_) == str(grp) and _pkw(x) is not None:
+                return _pkw(x), False
+    elif _pkw(w) is not None:
+        return _pkw(w), False
     n = len(spec.get("groups") or ())
     if pmax and n >= 2:
         return pmax * (n - 1) / n, True
@@ -4201,11 +4202,11 @@ def dp_power_factor(thrusters, failed, pmax):
     potencia que le toca: empuje ∝ potencia^(2/3). Aproximación prudente: como si todos fueran a tope a la vez.
     pmax: dp_power_spec(barco) (la potencia de cada escenario) o un número (la misma en todos)."""
     avail, _ = dp_power_avail(pmax, failed)
-    if avail <= 0:
+    if avail is None:
         return 1.0
     lost = dp_lost(thrusters, failed)
     p_act = sum(dp_thruster_power(th) for th in thrusters if id(th) not in lost)
-    return 1.0 if p_act <= avail or p_act <= 0 else (avail / p_act) ** (2 / 3)
+    return 1.0 if p_act <= avail or p_act <= 0 else (avail / p_act) ** (2 / 3)   # (avail 0: ningún empuje)
 
 
 def dp_az_pieces(th):
@@ -4659,6 +4660,7 @@ DP_SCAN_KN = 3.0
 DP_REFINE_DEG = 1.0        # la envolvente se afina hasta ~1° donde cambia entre «aguanta» y «no aguanta»
 DP_REFINE_KN = 10.0        # …y a mitad de camino donde el límite salta más que esto entre dos direcciones
 DP_REFINE_MAX = 24         # (como mucho tantas direcciones de más: el cálculo sigue acotado)
+DP_ENV_TOL_KN = 0.1        # lo dibujado entre dos direcciones tiene que aguantar con este margen (el del redondeo)
 
 
 def dp_limits_band(vessel, env_of, case="intact", step=10, vmax_kn=120.0, iters=14, refine=False):
@@ -4738,7 +4740,34 @@ def dp_limits_band(vessel, env_of, case="intact", step=10, vmax_kn=120.0, iters=
         elif h0 > 0 and (abs(h1 - h0) > DP_REFINE_KN or abs(l1 - l0) > DP_REFINE_KN):
             dm = (d0 + span / 2) % 360
             extra.append((dm, *band_at(dm)))
-    return sorted(out + [(round(d, 2), lo_, hi_) for d, lo_, hi_ in extra], key=lambda r: r[0])
+    res = sorted(out + [(round(d, 2), lo_, hi_) for d, lo_, hi_ in extra], key=lambda r: r[0])
+    # Comprobación: lo que la rosa dibuja ENTRE dos direcciones que aguantan (interpolando) tiene que aguantar de
+    # verdad. Se prueba a ¼, ½ y ¾ de cada tramo, en el borde de arriba (y en el de abajo si lo hay); donde no
+    # aguanta, esa dirección se calcula entera y se añade, y se vuelve a comprobar (hasta ~1.9° o el máximo).
+    added = 0
+    for _ in range(6):
+        new_ = []
+        for k_ in range(len(res)):
+            (d0, l0, h0), (d1, l1, h1) = res[k_], res[(k_ + 1) % len(res)]
+            span = (d1 - d0) % 360 or 360
+            if h0 <= 0 or h1 <= 0 or span < 2 * DP_REFINE_DEG:
+                continue
+            for f_ in (0.25, 0.5, 0.75):
+                dm = (d0 + span * f_) % 360
+                hi_i, lo_i = h0 + (h1 - h0) * f_, l0 + (l1 - l0) * f_
+                env_ok = lambda x: dp_holds(vessel, env_of(dm, x), case)   # noqa: E731
+                if not env_ok(hi_i - DP_ENV_TOL_KN) or (lo_i > 0 and not env_ok(lo_i + DP_ENV_TOL_KN)):
+                    new_.append((round(dm, 2), *band_at(dm)))
+                    break
+            if added + len(new_) >= 2 * DP_REFINE_MAX:
+                break
+        if not new_:
+            break
+        added += len(new_)
+        res = sorted(res + new_, key=lambda r: r[0])
+        if added >= 2 * DP_REFINE_MAX:
+            break
+    return res
 
 
 def dp_limits(vessel, env_of, case="intact", step=10, vmax_kn=120.0, iters=14):
@@ -4828,6 +4857,24 @@ def dp_plot_limit(plot, frm):
     return pts[0][1]
 
 
+def dp_plots_check(plot):
+    """Las dos plots juntas (mismas condiciones, las de «Conditions»): la de peor falla no puede aguantar más que la
+    de todos los propulsores en ninguna dirección (lo habitual: columnas cambiadas al importar). → problema o None"""
+    a, b = (plot or {}).get("intact") or [], (plot or {}).get("wcf") or []
+    if not a or not b or dp_plot_check(a) or dp_plot_check(b):
+        return None
+    worst = None
+    for d in sorted({float(x) % 360 for x, _ in a} | {float(x) % 360 for x, _ in b}):
+        li, lw = dp_plot_limit(a, d), dp_plot_limit(b, d)
+        if lw > li * 1.02 + 0.2 and (worst is None or lw - li > worst[1]):
+            worst = (d, lw - li, li, lw)
+    if worst:
+        d, _, li, lw = worst
+        return (f"the worst-failure plot holds more than the all-thrusters one ({lw:.0f} vs {li:.0f} kn at "
+                f"{d:03.0f}°): are the two columns swapped?")
+    return None
+
+
 def dp_plot_utilization(plot, wind_kn, frm):
     if dp_plot_check(plot):                              # (una plot que no sirve: sin calcular, nunca verde)
         return float("nan")
@@ -4850,10 +4897,7 @@ def dp_calibrate(vessel, plot, env_of, case="intact", others=()):
     el factor tocó su techo (DP_FIT_MAX_DOC con empujes del fabricante, DP_FIT_MAX_EST si son estimados).
     Un solo factor, a propósito: con una plot no hay datos para separar un propulsor de otro."""
     def lims_of(f, cs):
-        v = json.loads(json.dumps(vessel))
-        for th in v["thrusters"]:
-            th["efficiency"] = th.get("efficiency", 1.0) * f
-        return dict(dp_limits(v, env_of, cs, step=15, iters=11))
+        return dict(dp_limits(dp_apply_fit(vessel, f), env_of, cs, step=15, iters=11))
 
     def diffs(f, pl, cs):
         lims = lims_of(f, cs)
@@ -4863,7 +4907,8 @@ def dp_calibrate(vessel, plot, env_of, case="intact", others=()):
         e = [x for _, x in diffs(f, plot, case)]
         return sum(x * x for x in e) / max(1, len(e))
     doc = all(th.get("thrust_kn") not in (None, "") for th in vessel.get("thrusters", []))
-    cap = DP_FIT_MAX_DOC if doc else DP_FIT_MAX_EST
+    cap = DP_FIT_MAX_DOC if doc else DP_FIT_MAX_EST       # (y con empujes mezclados, los del fabricante no suben:
+    #  dp_apply_fit)
     gr = (math.sqrt(5) - 1) / 2                        # sección áurea (cada paso, un cálculo nuevo)
     lo, hi = 0.3, cap
     m1, m2 = hi - gr * (hi - lo), lo + gr * (hi - lo)
@@ -5588,8 +5633,8 @@ def sea_state(hs):
 
 def wind10_at(d, t):
     """Viento medio a 10 m en t (aunque se muestre a 50 m): para la escala Beaufort."""
-    ser = d.get("wind10_series") or [(r[0], r[1]) for r in d.get("wind_series") or []]
-    return at(ser, t)
+    ser = d.get("wind10_series") or d.get("wind_series") or []
+    return at([(r[0], r[1]) for r in ser if r[1] is not None], t)
 
 
 # Límites de seguridad del proyecto: (sección, dato, nombre, unidad). La marea tiene máximo y mínimo.
@@ -5918,7 +5963,7 @@ COLOR_PRESETS = ["#4dd0c8", "#26c6da", "#5aa9ff", "#7986cb", "#b388ff", "#f48fb1
 
 
 # ============================================================ ayuda y autor ===
-APP_VERSION = "1.7"
+APP_VERSION = "1.8"
 APP_AUTHOR = "John Urrecheaga"
 APP_COMPANY = "Gaeaquatic"
 
@@ -11181,14 +11226,7 @@ class DpDialog(Dialog):
             self.pl.setColumnWidth(i, w_)
         self.pl.horizontalHeader().setStretchLastSection(True)
         plot = self.c.get("plot") or {}
-        di = dict((int(a) % 360, b) for a, b in plot.get("intact") or [])
-        dw = dict((int(a) % 360, b) for a, b in plot.get("wcf") or [])
-        for r_, a in enumerate(self.PLOT_DIRS):
-            it = QTableWidgetItem(f"{a}°")
-            it.setFlags(Qt.ItemIsEnabled)
-            self.pl.setItem(r_, 0, it)
-            for c_, src in ((1, di), (2, dw)):
-                self.pl.setItem(r_, c_, QTableWidgetItem("" if a not in src else f"{float(src[a]):g}"))
+        self._fill_plot({k_: plot.get(k_) or [] for k_ in ("intact", "wcf")})
         self.pl.setMinimumHeight(220)
         right.addWidget(self.pl, 1)
         ir = QHBoxLayout()
@@ -11371,12 +11409,12 @@ class DpDialog(Dialog):
             ths.append(t_)
         v["thrusters"] = ths
         plot = {"intact": [], "wcf": []}
-        for r_, a in enumerate(self.PLOT_DIRS):
+        for r_, a in enumerate(self.plot_dirs):
             for c_, key in ((1, "intact"), (2, "wcf")):
                 it = self.pl.item(r_, c_)
-                x = num(it.text() if it else "", f"plot {a}°")
+                x = num(it.text() if it else "", f"plot {a:g}°")
                 if x is not None:
-                    plot[key].append([a, x])
+                    plot[key].append([int(a) if a == int(a) else a, x])
         cur = num(self.pcur.text(), "plot current")
         if cur is not None:
             plot["current_kn"] = cur
@@ -11418,7 +11456,10 @@ class DpDialog(Dialog):
             cap = (f"\nThe factor reached its limit ×{det['cap']:.1f} (" + ("thrusts from the maker: it cannot give "
                    "more" if det.get("documented") else "thrusts estimated from power") + "): what is missing is "
                    "not thrust — look at the loads, the losses or the plot conditions.")
-        return (f"Fitted to the plot: thrust × {float(f):.2f}" + (f"  ({per})" if per else
+        mixed = float(f) > DP_FIT_MAX_DOC and any(th.get("thrust_kn") not in (None, "")
+                                                  for th in (self.c.get("vessel") or {}).get("thrusters", []))
+        return (f"Fitted to the plot: thrust × {float(f):.2f}" + (" (only the estimated ones: a thrust from the maker "
+                "is not raised)" if mixed else "") + (f"  ({per})" if per else
                 f"  (mean difference {err:.1f} kn)") + ". Still «estimated»: the fit only adjusts the thrust, not "
                 "the wind, current or wave loads." + poor + cap)
 
@@ -11530,11 +11571,39 @@ class DpDialog(Dialog):
             say(self.msg, "")
         pol.update()
 
+    def _fill_plot(self, cols):
+        """La tabla de la plot: una fila cada 15° y, además, una por cada dirección que traiga la plot (importada
+        cada 10° o 5°, o con puntos sueltos): sus puntos ORIGINALES, sin interpolar nada (un mínimo no se pierde)."""
+        dd = {k_: {round(float(a) % 360, 2): v for a, v in (cols.get(k_) or [])} for k_ in ("intact", "wcf")}
+        self.plot_dirs = sorted(set(map(float, self.PLOT_DIRS)) | set(dd["intact"]) | set(dd["wcf"]))
+        self.pl.setRowCount(len(self.plot_dirs))
+        for r_, a in enumerate(self.plot_dirs):
+            it = QTableWidgetItem(f"{a:g}°")
+            it.setFlags(Qt.ItemIsEnabled)
+            self.pl.setItem(r_, 0, it)
+            for c_, k_ in ((1, "intact"), (2, "wcf")):
+                x = dd[k_].get(a)
+                self.pl.setItem(r_, c_, QTableWidgetItem("" if x is None else f"{float(x):g}"))
+
+    def _plot_cols(self):
+        """Lo escrito ahora en la tabla de la plot: {«intact»: [[dir, kn]], «wcf»: […]} (sin comprobar)."""
+        out = {"intact": [], "wcf": []}
+        for r_, a in enumerate(self.plot_dirs):
+            for c_, k_ in ((1, "intact"), (2, "wcf")):
+                it = self.pl.item(r_, c_)
+                try:
+                    x = float((it.text() if it else "").strip().replace(",", "."))
+                except ValueError:
+                    continue
+                out[k_].append([a, x])
+        return out
+
     def set_plot_column(self, col, pts):
-        """Llena una columna de la plot (1 = todos, 2 = peor falla) con [(dirección, kn)] cada 15°."""
-        vals = {int(a) % 360: v for a, v in pts}
-        for r_, a in enumerate(self.PLOT_DIRS):
-            self.pl.setItem(r_, col, QTableWidgetItem("" if a not in vals else f"{float(vals[a]):g}"))
+        """Llena una columna de la plot (1 = todos, 2 = peor falla) con [(dirección, kn)] TAL CUAL (las
+        direcciones que traiga: la tabla gana las filas que hagan falta; lo que había en esa columna se quita)."""
+        cols = self._plot_cols()
+        cols[("intact", "wcf")[col - 1]] = [[float(a) % 360, float(v)] for a, v in pts]
+        self._fill_plot(cols)
         self.refresh_soon()
 
     def calibrate(self):
@@ -11543,9 +11612,9 @@ class DpDialog(Dialog):
         if not c["plot"][key] or not self._ready(c["vessel"]):
             say(self.msg, "To fit, fill in the vessel, the thrusters and the plot.", COL["err"])
             return
-        why = dp_plot_check(c["plot"][key])
+        why = dp_plot_check(c["plot"][key]) or dp_plots_check(c["plot"])
         if why:
-            say(self.msg, f"To fit, the plot must be complete: {why}.", COL["err"])
+            say(self.msg, f"To fit, the plot must be complete and right: {why}.", COL["err"])
             return
         c["calibrated"] = None
         job = {"res": None}
@@ -11605,6 +11674,10 @@ class DpDialog(Dialog):
                     say(self.msg, f"Capability plot «{lab}»: {why}. Leave the column empty if you do not have it.",
                         COL["err"])
                     return False
+        why = dp_plots_check(c["plot"])
+        if why:
+            say(self.msg, f"Capability plot: {why}", COL["err"])
+            return False
         if not dp_thresholds(c)[2]:
             say(self.msg, "Orange must be below red, both above 0 and red at most 100 % (from 100 % it cannot "
                 "hold: always red). E.g. 50 and 80 %.", COL["err"])
@@ -11650,10 +11723,11 @@ class DpDialog(Dialog):
             for key, lab in (("intact", "All"), ("wcf", "Worst failure")):
                 pl = (data.get("plot") or {}).get(key) or []
                 why = dp_plot_check(pl) if pl else None
-                off = sorted({float(a) % 360 for a, _ in pl if (float(a) % 360) % 15}) if not why else []
-                if why or off:
-                    raise ValueError(f"capability plot «{lab}»: " + (why or "directions not every 15° ("
-                                     + ", ".join(f"{a:g}°" for a in off[:4]) + "): write them in the table by hand"))
+                if why:
+                    raise ValueError(f"capability plot «{lab}»: {why}")
+            why = dp_plots_check(data.get("plot") or {})
+            if why:
+                raise ValueError(f"capability plot: {why}")
             self.c.update({k_: data[k_] for k_ in ("vessel", "plot", "calibrated", "cal_err", "cal_sig", "cal_info") if k_ in data})
         except (OSError, ValueError) as ex:
             say(self.msg, f"Cannot read it: {ex}", COL["err"])
@@ -11706,6 +11780,9 @@ def dp_plot_tables(text):
                 if len(vals2) == len(vals) and all(0 < v < 250 for v in vals2):
                     out.append((lab or f"row {len(out) + 1}", sorted(dict((a % 360, b) for a, b in zip(vals, vals2)).items())))
     return out
+
+
+DP_DIGI_STEP = 5           # el lector del dibujo de la plot mira cada 5°
 
 
 def dp_resample15(pts):
@@ -11819,7 +11896,7 @@ class DpPlotCanvas(QWidget):
 
 class DpPlotDigitizer(Dialog):
     """Leer una capability plot dibujada (PDF o imagen): se marca el centro, el anillo de fuera con su valor, el 0°
-    y el color de la línea; el widget sigue esa línea en cada dirección (cada 15°) y lo que no encuentre o esté mal
+    y el color de la línea; el widget sigue esa línea en cada dirección (cada 5°) y lo que no encuentre o esté mal
     se corrige con un clic. El resultado va a la tabla de la ventana DP."""
     STEPS = ("1 · Click the CENTRE of the plot.",
              "2 · Click on the OUTER ring of the scale and write its value below.",
@@ -11947,7 +12024,7 @@ class DpPlotDigitizer(Dialog):
             a, r = self._polar(q)
             if a is None:
                 return
-            d = int(round(a / 15.0)) * 15 % 360
+            d = int(round(a / DP_DIGI_STEP)) * DP_DIGI_STEP % 360
             self.m.setdefault("pts", {})[d] = (self.ray(d, r)[0], self.ray(d, r)[1], False)
             self.m["missing"] = [x for x in self.m.get("missing", []) if x != d]
         self.canvas.marks = dict(self.m, ray=self.ray)
@@ -11997,7 +12074,7 @@ class DpPlotDigitizer(Dialog):
         c, r_px, a0, sg = self._geom()
         keep = {d: q for d, q in (self.m.get("pts") or {}).items() if not q[2]}   # (lo corregido a mano se queda)
         pts, miss = {}, []
-        for d in range(0, 360, 15):
+        for d in range(0, 360, DP_DIGI_STEP):             # (cada 5°: un mínimo estrecho no se salta)
             if d in keep:
                 pts[d] = keep[d]
                 continue
@@ -12055,8 +12132,9 @@ class DpPlotTables(Dialog):
         super().__init__(app, "Capability plot from a PDF")
         self.dlg, self.path, self.tables = dlg, path, tables
         self.add(self.label("Tables found in the PDF", "title"))
-        self.add(self.label("Choose which one is «All thrusters» and which «Worst failure». Directions that are not "
-                            "every 15° are interpolated into the table's rows.", "hint", wrap=True))
+        self.add(self.label("Choose which one is «All thrusters» and which «Worst failure». Every direction of the PDF "
+                            "is kept as it is (the table gets the rows it needs): nothing is interpolated.", "hint",
+                            wrap=True))
         g = QGridLayout()
         self.cb = {}
         for r_, (key, lab) in enumerate(((1, "All thrusters"), (2, "Worst failure"))):
@@ -12100,13 +12178,13 @@ class DpPlotTables(Dialog):
             i = cb.currentData()
             if i is None:
                 continue
-            pts, interp = dp_resample15([(a, v * f) for a, v in self.tables[i][1]])
-            why = dp_plot_check(self.tables[i][1])
+            pts = [(a, round(v * f, 2)) for a, v in self.tables[i][1]]   # (los puntos del PDF TAL CUAL: nada
+            why = dp_plot_check(self.tables[i][1])                       #  interpolado a otra malla)
             if why:
                 say(self.msg, f"«{self.tables[i][0]}»: {why}.", COL["err"])
                 return
             self.dlg.set_plot_column(key, pts)
-            done.append(("All thrusters", "Worst failure")[key - 1] + (" (interpolated to 15°)" if interp else ""))
+            done.append(("All thrusters", "Worst failure")[key - 1] + f" ({len(pts)} directions, as in the PDF)")
         if not done:
             say(self.msg, "Choose at least one table.", COL["err"])
             return
@@ -12425,12 +12503,13 @@ Set it up in <b>menu ▸ Warnings ▸ DP capability…</b> (it is kept with the 
 worst failure) and choose <b>Use the plot</b>. The use is (wind ÷ limit)². It is only right when the current and the
 waves are like the ones the plot was made for (they are written on it; choose them under «Conditions», and the pill
 shows them). The plot needs at least 8 directions, with no gap of more than 45° (also from the last one round to the
-first) and every limit above 0; otherwise it is not saved. The table has a row every 15°: a plot imported from a
-file must use those directions too (one made every 10°, for instance, has to be typed in by hand).
-<b>Import the plot from a PDF or picture…</b> fills the table for you: if the PDF has the table of limits, it is read
-from it (values every 10° are interpolated to the 15° rows); if it only has the drawing, you click the centre, the
-outer ring (and write its value and unit), the 0° mark and the line you want, and the widget follows that line all
-round. Mouse wheel to zoom, right button to move the page; click near a direction to correct it. Always check the
+first) and every limit above 0; otherwise it is not saved. The table has a row every 15°, plus one for every other
+direction the plot brings (a plot made every 10° or 5° keeps all its points: nothing is interpolated, so a narrow
+minimum is never lost). The worst-failure plot cannot hold more than the all-thrusters one in any direction (the two
+columns swapped, usually).
+<b>Import the plot from a PDF or picture…</b> fills the table for you: if the PDF has the table of limits, its points
+are used as they are; if it only has the drawing, you click the centre, the outer ring (and write its value and
+unit), the 0° mark and the line you want, and the widget follows that line all round, every 5°. Mouse wheel to zoom, right button to move the page; click near a direction to correct it. Always check the
 values in the table before saving.</li>
 <li><b>Without documents</b>: length, beam, draft and the thrusters (position, power, the group lost together in the
 worst failure, rudder). The widget adds up the wind (Blendermann coefficients for the vessel type), the current and the
@@ -12489,14 +12568,22 @@ If no heading holds, it says «no heading holds · least bad». It is a calculat
 <p><b>Power after a failure.</b> Losing a redundancy group usually takes its switchboard and generators with it. Write
 the power left in «After losing a group» (one number, or one per group: «PS=4000, SB=4000»). If it is empty and
 «Power for thrusters» is written, it is shared equally between the groups (two groups: half) and the pill says
-«power after failure assumed».<br>
+«power after failure assumed»: never green. 0 means nothing is left; it cannot be more than the power with
+everything, and the names must be the vessel's groups.<br>
 <b>Waves.</b> If the total sea and √(swell² + wind sea²) differ by more than 25 % (for example, total from ECMWF WAM and
-parts from MFWAM), the larger one is used and the pill says «waves uncertain»: never green.<br>
-<b>Between forecast hours.</b> When the wind, the current or a sea turns more than 10° in an hour, the DP band and the
-warnings are also worked out every 15 minutes.<br>
-<b>Hours without wind</b> stay a real gap in the band (no colour), with their own grey warning.<br>
+parts from MFWAM), or one part alone is bigger than the total, nobody knows which is right: both are worked out (the
+parts grown to the total, and the total alone with its own direction and period) and the worse one is used. The
+pill says «waves uncertain»: never green.<br>
+<b>In time.</b> The DP band and the warnings use one common timeline: every wind, current and wave time, plus every
+15 minutes over the whole forecast, plus (with a plot) the moment the relative wind passes each direction of the
+plot, where its minima are. Something shorter than 15 minutes and away from those moments can still be missed.<br>
+<b>Hours without wind</b> stay a real gap in the band (no colour), with their own grey warning; no wind forecast at
+all, or no heading, also gets its own grey warning.<br>
 <b>The rose</b> never draws a band towards a direction that cannot hold: the edge is searched to about 1° and drawn
-as a step. Its limits are rounded inwards.</p>
+as a step. Between two directions that hold, what it draws is checked at ¼, ½ and ¾ of the way; where it does not
+hold, that direction is worked out too. Its limits are rounded inwards.<br>
+<b>Heading.</b> The DP takes the gyro / compass straight from the NMEA input (it does not need the map open); an old
+heading (no news for a while) does not count, and the COG never replaces it.</p>
 <h3>Heading</h3>
 <p>The DP is worked out with a real heading only: the gyro / compass by NMEA, or the heading typed on the map. The
 course over ground (COG) does not count: on DP the vessel can be stopped pointing anywhere. Without one, the pill
@@ -12888,12 +12975,13 @@ Se configura en <b>menú ▸ Warnings ▸ DP capability…</b> (se guarda con el
 tras la peor falla) y se elige <b>Use the plot</b>. El uso es (viento ÷ límite)². Solo vale cuando la corriente y las
 olas se parecen a las de la plot (vienen escritas en ella; se eligen en «Conditions» y la pastilla las muestra). La plot
 necesita al menos 8 direcciones, sin huecos de más de 45° (también del último rumbo al primero, pasando por 360°) y
-todos los límites mayores que 0; si no, no se guarda. La tabla tiene una fila cada 15°: una plot importada de un
-archivo tiene que usar esas direcciones (una hecha cada 10°, por ejemplo, hay que escribirla a mano).
-<b>Import the plot from a PDF or picture…</b> llena la tabla: si el PDF trae la tabla de límites, se lee de ahí (los
-valores cada 10° se interpolan a las filas de 15°); si solo trae el dibujo, se hace clic en el centro, en el anillo de
-fuera (y se escribe su valor y unidad), en la marca de 0° y en la línea que se quiere, y el widget sigue esa línea
-alrededor. Rueda del ratón para acercar, botón derecho para mover la página; un clic cerca de una dirección la
+todos los límites mayores que 0; si no, no se guarda. La tabla tiene una fila cada 15°, y además una por cada otra
+dirección que traiga la plot (una hecha cada 10° o 5° conserva todos sus puntos: no se interpola nada, así que un
+mínimo estrecho nunca se pierde). La plot de peor falla no puede aguantar más que la de todos los propulsores en
+ninguna dirección (suele ser que las columnas están cambiadas).
+<b>Import the plot from a PDF or picture…</b> llena la tabla: si el PDF trae la tabla de límites, se usan sus puntos
+tal cual; si solo trae el dibujo, se hace clic en el centro, en el anillo de fuera (y se escribe su valor y unidad),
+en la marca de 0° y en la línea que se quiere, y el widget sigue esa línea alrededor, cada 5°. Rueda del ratón para acercar, botón derecho para mover la página; un clic cerca de una dirección la
 corrige. Revisa siempre los valores de la tabla antes de guardar.</li>
 <li><b>Sin documentación</b>: eslora, manga, calado y los propulsores (posición, potencia, el grupo que se pierde junto
 en la peor falla, timón). El widget suma el viento (coeficientes de Blendermann según el tipo de barco), la corriente y
@@ -12951,14 +13039,23 @@ ningún rumbo aguanta, dice «no heading holds · least bad». Es un cálculo, n
 <p><b>Potencia tras una falla.</b> Perder un grupo de redundancia suele llevarse su cuadro y sus generadores. Escriba
 la potencia que queda en «After losing a group» (un número, o uno por grupo: «PS=4000, SB=4000»). Si se deja vacío y
 está escrita «Power for thrusters», se supone repartida por igual entre los grupos (dos grupos: la mitad) y la
-pastilla dice «power after failure assumed».<br>
+pastilla dice «power after failure assumed»: nunca en verde. 0 es que no queda nada; no puede ser más que la potencia
+con todo, y los nombres tienen que ser los de los grupos del barco.<br>
 <b>Olas.</b> Si la mar total y √(swell² + mar de viento²) difieren más de un 25 % (por ejemplo, total de ECMWF WAM y
-partes de MFWAM), se usa la mayor y la pastilla dice «waves uncertain»: nunca en verde.<br>
-<b>Entre horas del pronóstico.</b> Si el viento, la corriente o una mar giran más de 10° en una hora, la banda DP y los
-avisos se calculan también cada 15 minutos.<br>
-<b>Las horas sin viento</b> quedan como un hueco de verdad en la banda (sin color), con su propio aviso en gris.<br>
+partes de MFWAM), o una parte sola es mayor que la total, no se sabe cuál es la buena: se calculan las dos (las
+partes crecidas hasta la total, y la total sola con su dirección y periodo) y vale la peor. La pastilla dice «waves
+uncertain»: nunca en verde.<br>
+<b>En el tiempo.</b> La banda DP y los avisos usan una línea de tiempo común: cada hora de viento, corriente y olas,
+más una cada 15 minutos en todo el pronóstico, más (con plot) el momento en que el viento relativo pasa por cada
+dirección de la plot, donde están sus mínimos. Algo de menos de 15 minutos y lejos de esos momentos aún puede
+escaparse.<br>
+<b>Las horas sin viento</b> quedan como un hueco de verdad en la banda (sin color), con su propio aviso en gris; sin
+ningún pronóstico de viento, o sin rumbo, también hay aviso en gris.<br>
 <b>La rosa</b> nunca dibuja una franja hacia una dirección que no aguanta: el borde se busca hasta ~1° y se dibuja
-como un escalón. Sus límites se redondean hacia dentro.</p>
+como un escalón. Entre dos direcciones que aguantan, lo dibujado se comprueba a ¼, ½ y ¾ del tramo; donde no aguanta,
+esa dirección también se calcula. Sus límites se redondean hacia dentro.<br>
+<b>Rumbo.</b> El DP toma el giro / compás directamente de la entrada NMEA (no hace falta abrir el mapa); un rumbo viejo
+(sin noticias hace rato) no vale, y el COG nunca lo sustituye.</p>
 <h3>Rumbo</h3>
 <p>El DP solo se calcula con un rumbo de verdad: el del giro / compás por NMEA, o el escrito en el mapa. El rumbo
 sobre el fondo (COG) no vale: en DP el barco puede estar parado apuntando a cualquier lado. Sin él, la pastilla lo
@@ -14955,6 +15052,18 @@ def dp_vessel_norm(v):
             pass
     if isinstance(v.get("thrusters"), list):
         nv["thrusters"] = [fix(th, DP_TH_NUM) if isinstance(th, dict) else th for th in v["thrusters"]]
+        for th in nv["thrusters"]:                       # (zonas prohibidas escritas como texto: «80», «100»)
+            fz = th.get("forbidden") if isinstance(th, dict) else None
+            if isinstance(fz, (list, tuple)):
+                zz = []
+                for z_ in fz:
+                    if isinstance(z_, (list, tuple)) and len(z_) == 2:
+                        try:
+                            z_ = [float(str(x).strip().replace(",", ".")) for x in z_]
+                        except ValueError:
+                            pass
+                    zz.append(z_)
+                th["forbidden"] = zz
     return nv
 
 
@@ -14966,7 +15075,7 @@ def dp_parse_pwcf(txt):
         return None
     try:
         x = float(t.replace(",", "."))
-        if math.isfinite(x) and x > 0:
+        if math.isfinite(x) and x >= 0:
             return x
         raise ValueError(t)
     except ValueError:
@@ -14977,7 +15086,7 @@ def dp_parse_pwcf(txt):
         if not m_:
             raise ValueError(tok.strip())
         out[m_.group(1)] = float(m_.group(2).replace(",", "."))
-    if not out or not all(x > 0 for x in out.values()):
+    if not out or not all(x >= 0 for x in out.values()):
         raise ValueError(t)
     return out
 
@@ -14999,8 +15108,20 @@ def dp_vessel_check(v, model=True):
     w = v.get("power_kw_wcf")
     if w not in (None, "", {}):
         vals = list(w.values()) if isinstance(w, dict) else [w]
-        if not all(_fin(x) and float(x) > 0 for x in vals):
-            return "power after losing a group must be a number above 0"
+        if not all(_fin(x) and float(x) >= 0 for x in vals):
+            return "power after losing a group must be a number (0 or more)"
+        pm = v.get("power_kw_max")
+        if pm not in (None, "") and _fin(pm) and any(float(x) > float(pm) for x in vals):
+            return "power after losing a group cannot be more than the power for thrusters with everything"
+        if isinstance(w, dict):
+            try:
+                grs = {str(g) for g in dp_groups(v)} if isinstance(v.get("thrusters"), list) else set()
+            except TypeError:                            # (un grupo que no vale: lo dice la comprobación de abajo)
+                grs = set(map(str, w))
+            unk = [str(k_) for k_ in w if str(k_) not in grs]
+            if unk:
+                return ("power after losing a group: no group called " + ", ".join(f"«{x}»" for x in unk)
+                        + (" (groups: " + ", ".join(sorted(grs)) + ")" if grs else ""))
     ths = v.get("thrusters") or []
     if not isinstance(ths, list):
         return "the thrusters are not a list"
@@ -15014,12 +15135,17 @@ def dp_vessel_check(v, model=True):
         if not isinstance(kd, str) or kd not in DP_KN_PER_KW:
             return f"{nm}: unknown type"
         gr = th.get("group")
-        if gr is not None and (isinstance(gr, bool) or not isinstance(gr, (str, int, float))):
+        if gr is not None and (isinstance(gr, bool) or not isinstance(gr, (str, int, float))
+                               or (isinstance(gr, float) and not math.isfinite(gr))):
             return f"{nm}: group must be a name or a number"
         if th.get("rudder_lift") not in (None, "") and not (_fin(th["rudder_lift"]) and 0 <= float(th["rudder_lift"]) <= 1.5):
             return f"{nm}: rudder lift must be a number from 0 to 1.5"
         if not isinstance(th.get("forbidden") or [], (list, tuple)):
             return f"{nm}: the no-go zones are not a list"
+        for z_ in th.get("forbidden") or []:
+            if not (isinstance(z_, (list, tuple)) and len(z_) == 2 and all(
+                    isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in z_)):
+                return f"{nm}: a no-go zone must be two numbers (from-to degrees)"
         if th.get("power_kw") in (None, "") and th.get("thrust_kn") in (None, ""):
             return f"{nm}: needs its power or its thrust"
         for key, lab in (("power_kw", "power"), ("thrust_kn", "thrust"), ("efficiency", "fit factor")):
@@ -15063,7 +15189,8 @@ def dp_env_at(d, t, hdg):
             v = at_gap([(r[0], r[1]) for r in ser if r[1] is not None], t)
             if v is not None and z != 10 and _fin(v):
                 v = v * (10.0 / z) ** WIND_ALPHA         # (solo sin el de 10 m guardado)
-        dr = dir_interp([(r[0], r[2]) for r in ser if r[2] is not None], t)
+        dser = s10 if s10 and all(len(r) > 2 for r in s10) else ser   # (la dirección, también la de 10 m: en
+        dr = dir_interp([(r[0], r[2]) for r in dser if r[2] is not None], t)   #  DTN cambia con la altura)
         vd = at_gap([(r[0], r[1]) for r in ser if r[1] is not None], t) if s10 else None   # (el que se ve: si
         if (v is not None and not (_fin(v) and v >= 0)) or (dr is not None and not _fin(dr)) or \
                 (vd is not None and not (_fin(vd) and vd >= 0)):                           #  no vale, tampoco)
@@ -15110,6 +15237,9 @@ def dp_env_at(d, t, hdg):
     else:
         if (sw is None or ws is None) and tot is not None:   # falta una parte: lo que la total tiene de más
             have = sw or ws
+            if max(have[0], tot[0]) >= 0.3 and have[0] > DP_WAVE_MISMATCH * max(tot[0], 0.05):
+                env["_wave_mismatch"] = (tot[0], have[0])          # (una parte MAYOR que la total: no cuadran;
+                env["_alt"] = {"waves": [tot] if tot[0] >= 0.05 else [], "windsea": tot}   # las dos hipótesis)
             hs_m = math.sqrt(max(0.0, tot[0] ** 2 - have[0] ** 2))
             if sw is None:
                 sw = (hs_m, tot[1], tot[2])
@@ -15120,6 +15250,8 @@ def dp_env_at(d, t, hdg):
             hc, ht = math.hypot(sw[0], ws[0]), tot[0]                  # (pueden venir de modelos distintos:
             if max(hc, ht) >= 0.3 and max(hc, ht) > DP_WAVE_MISMATCH * max(min(hc, ht), 0.05):   # total de ECMWF
                 env["_wave_mismatch"] = (ht, hc)                        #  WAM, partes de MFWAM). No: incierto,
+                env["_alt"] = {"waves": [tot] if tot[0] >= 0.05 else [], "windsea": tot}   # (la otra hipótesis:
+                #  la total sola, con SU dirección y periodo; el cálculo usa la peor de las dos)
                 if ht > hc:                                             #  y se usa la MÁS energética: las
                     if hc >= 0.05:                                      #  partes, crecidas hasta la total
                         f_ = ht / hc
@@ -15206,6 +15338,45 @@ def dp_level(u, c, t=None):
     return lv
 
 
+def _dp_env_sig(env):
+    """Una firma de los datos de entrada del DP (redondeada muy por debajo de lo que se nota en el %)."""
+    def r(x):
+        if isinstance(x, (list, tuple)):
+            return tuple(r(y) for y in x)
+        if isinstance(x, dict):
+            return tuple(sorted((k_, r(y)) for k_, y in x.items()))
+        return round(x, 3) if isinstance(x, float) and math.isfinite(x) else x
+    return r({k_: env.get(k_) for k_ in ("wind", "current", "waves", "windsea", "_missing", "_invalid",
+                                         "_wave_mismatch", "_alt", "_derived", "_total_only")})
+
+
+def dp_env_variants(env):
+    """El entorno y, si las olas no cuadran (total frente a partes), también la otra hipótesis: la total sola, con su
+    dirección y periodo. No se sabe cuál es la buena: se calculan las dos y vale la peor."""
+    alt = env.get("_alt")
+    return [env] + ([dict(env, waves=alt["waves"], windsea=alt["windsea"])] if alt else [])
+
+
+def dp_utilization_env(vessel, env, case="intact"):
+    """dp_utilization con la peor de las hipótesis de olas (dp_env_variants). → (%, detalle, entorno usado)"""
+    best = None
+    for e_ in dp_env_variants(env):
+        u, det = dp_utilization(vessel, e_, case)
+        if best is None or not (u <= best[0]):           # (inf / nan: la peor)
+            best = (u, det, e_)
+    return best
+
+
+def dp_band_combine(a, b):
+    """Dos envolventes [(dirección, desde, hasta)] → la que aguanta solo donde aguantan las dos (la prudente)."""
+    out = []
+    for d in sorted({r[0] for r in a} | {r[0] for r in b}):
+        (l1, h1), (l2, h2) = dp_band_at(a, d), dp_band_at(b, d)
+        lo, hi = max(l1, l2), min(h1, h2)
+        out.append((d, lo, hi) if h1 > 0 and h2 > 0 and lo <= hi else (d, 0.0, 0.0))
+    return out
+
+
 def dp_band_at(rel, frm):
     """(desde, hasta) de la envolvente [(dirección, desde, hasta)] para una dirección, interpolando entre las dos
     calculadas de al lado; si una de las dos no aguanta nunca, (0, 0): entre «aguanta» y «no aguanta» no se sabe
@@ -15248,13 +15419,13 @@ def dp_state(st, d, t, hdg):
     c = dp_conf(st)
     if c is None or hdg is None or not d:
         return None
-    key = (id(d), round(t / 300), round(hdg), dp_ckey(c))                       # (id(d): otro pronóstico u
-    if key in _DP_MEMO:                                                       #  otro punto = otro cálculo)
-        return _DP_MEMO[key]
-    if len(_DP_MEMO) > 400:
-        _DP_MEMO.clear()
     case, mode = c.get("case", "wcf"), c.get("mode", "model")
     env, ab = dp_env_at(d, t, hdg)
+    key = (id(d), round(hdg, 1), _dp_env_sig(env), dp_ckey(c))   # (se reutiliza SOLO con los mismos datos de
+    if key in _DP_MEMO:                                          #  entrada: otro minuto con otro viento, otro
+        return _DP_MEMO[key]                                     #  cálculo; id(d): otro pronóstico / punto)
+    if len(_DP_MEMO) > 400:
+        _DP_MEMO.clear()
     miss = env.get("_missing") or []
     out = {"case": case, "mode": mode, "group": None, "wind": ab.get("wind"), "missing": miss,
            "thresholds_ok": dp_thresholds(c)[2]}
@@ -15273,7 +15444,7 @@ def dp_state(st, d, t, hdg):
     wind = env["wind"]
     if mode == "plot":
         plot = c["plot"][case]
-        why = dp_plot_check(plot)
+        why = dp_plot_check(plot) or dp_plots_check(c.get("plot"))
         if why:                                          # (una plot que no sirve: se dice, en gris)
             out.update(plotbad=why, u=None, level="none", env=[], lim=None)
             return out
@@ -15284,12 +15455,14 @@ def dp_state(st, d, t, hdg):
         out["plot_cur"] = (c.get("plot") or {}).get("current_kn")
     else:
         v = dp_vessel_used(c)
-        out["u"], det = dp_utilization(v, env, case)
+        out["u"], det, env_w = dp_utilization_env(v, env, case)
+        out["wave_alt"] = env_w is not env                # (la peor hipótesis de olas es la total sola)
         out["group"] = det.get("worst_group")
         out["wcf_incomplete"] = det.get("wcf_incomplete")
         out["power_assumed"] = dp_power_assumed(v, case)   # (potencia tras la falla: supuesta, no escrita)
         out["waves_derived"] = bool(env.get("_derived"))
-        rel, fresh = dp_env_async(key, v, env, case, (dp_ckey(c, levels=False), d.get("pos")))
+        ekey = (id(d), round(t / 300), round(hdg), dp_ckey(c))   # (la envolvente, que tarda, sí por tramos de
+        rel, fresh = dp_env_async(ekey, v, env, case, (dp_ckey(c, levels=False), d.get("pos")))   #  5 min / 1°)
         if rel == "error":
             out["env_error"], rel = True, None
         out["pending"] = not fresh
@@ -15299,17 +15472,19 @@ def dp_state(st, d, t, hdg):
     out["lim"] = dp_band_at(rel, wind[1])[1] if rel and fresh else None
     out["lim_lo"] = dp_band_at(rel, wind[1])[0] if rel and fresh and out["env_lo"] else 0.0
     lv = dp_level(out["u"], c, t)
-    out["floor_warn"] = bool(out.get("wcf_incomplete") or (mode == "model" and miss) or env.get("_wave_mismatch"))
+    out["floor_warn"] = bool(out.get("wcf_incomplete") or (mode == "model" and (
+        miss or env.get("_wave_mismatch") or out.get("power_assumed"))))        # (en modo plot, las olas y la
+    #  potencia no entran en el cálculo: las condiciones son las de la plot)
     if lv != "none" and out["floor_warn"] and lv == "ok":
         lv = "warn"                                      # (peor falla incompleta, faltan corriente / olas, u olas
-    out["wave_mismatch"] = env.get("_wave_mismatch")     #  total y por partes que no cuadran)
+    out["wave_mismatch"] = env.get("_wave_mismatch") if mode == "model" else None   #  total y partes que no cuadran)
     out["level"] = lv
     out["indeterminate"] = lv == "none"
     out["hdg"] = hdg
     if lv in ("warn", "alarm") and not dp_bad(out["u"]):  # en naranja o rojo: por qué, y qué rumbo lo arregla
         if mode == "model":
             try:
-                out["cause"] = dp_cause(v, env)
+                out["cause"] = dp_cause(v, env_w)
             except Exception:                            # noqa: BLE001
                 out["cause"] = None
         scan = dp_headings_async(c, d, t)
@@ -15372,6 +15547,9 @@ def _dp_series_calc(c_, d_, h_, hours):
     v_ = dp_vessel_used(c_)
     case = c_.get("case", "wcf")
     v_bad = c_.get("mode") != "plot" and dp_vessel_check(v_)
+    p_assumed = c_.get("mode") != "plot" and not v_bad and dp_power_assumed(v_, case)
+    if c_.get("mode") == "plot" and dp_plots_check(c_.get("plot")):   # (plots que no cuadran: sin calcular)
+        v_bad = True
     for t in hours:
         env, _ = dp_env_at(d_, t, h_)
         if env.get("_invalid") or v_bad:                 # (datos que no sirven: sin calcular, en gris)
@@ -15384,44 +15562,64 @@ def _dp_series_calc(c_, d_, h_, hours):
         if c_.get("mode") == "plot":
             out.append((t, dp_plot_utilization(c_["plot"][case], w[0], w[1]), False))
         else:
-            out.append((t, dp_utilization(v_, env, case)[0], bool(env.get("_missing") or env.get("_wave_mismatch"))))
+            out.append((t, dp_utilization_env(v_, env, case)[0],
+                        bool(env.get("_missing") or env.get("_wave_mismatch") or p_assumed)))
     return out
 
 
-DP_SUB_DEG = 10.0          # si en una hora gira más que esto el viento, la corriente o una mar…
-DP_SUB_S = 900             # …la banda y los avisos calculan también cada 15 min entre esas dos horas
+DP_STEP_S = 900            # la banda y los avisos: el DP cada 15 min en todo el pronóstico…
 
 
-def dp_series_times(d, hours):
-    """Las horas del pronóstico y, entre dos seguidas en que el viento, la corriente o alguna mar cambia de
-    dirección más de DP_SUB_DEG, también cada 15 min: con la dirección girando, el peor momento puede estar entre
-    las dos horas (la pastilla lo calcula en cualquier minuto; la banda y los avisos, así, también)."""
-    dirs = [[(r[0], r[2]) for r in d.get("wind_series") or [] if r[2] is not None]]
-    dirs.append([(t, tt[1]) for t, tt, _ in d.get("cur_series") or [] if tt and tt[1] is not None])
-    ws = d.get("wave_series") or []
-    for ix in (2, 5, 7):
-        dirs.append([(r[0], r[ix]) for r in ws if len(r) > ix and r[ix] is not None])
-    out = list(hours)
-    for a, b in zip(hours, hours[1:]):
-        if not 0 < b - a <= 3 * 3600:
-            continue
-        turn = 0.0
-        for ser in dirs:
-            if ser:
-                da, db = dir_interp(ser, a), dir_interp(ser, b)
-                if da is not None and db is not None:
-                    turn = max(turn, abs((db - da + 180) % 360 - 180))
-        if turn > DP_SUB_DEG:
-            n = int(math.ceil((b - a) / DP_SUB_S))
-            out += [a + (b - a) * q / n for q in range(1, n)]
-    return sorted(out)
+def dp_series_times(d, c=None, hdg=None):
+    """Los instantes en que la banda y los avisos calculan el DP: una línea de tiempo común con las horas del
+    viento, de la corriente y de las olas (un pico de olas entre dos horas de viento cuenta), más uno cada 15 min
+    en todo el pronóstico; y en modo plot, también el instante en que el viento relativo pasa por cada dirección de
+    la plot (ahí están sus mínimos: entre dos de ellas el límite cambia en línea recta). Lo que dure menos de 15 min
+    (y no sea uno de esos) puede no verse."""
+    ws = [r for r in d.get("wind_series") or []]
+    if not ws:
+        return []
+    t0, t1 = ws[0][0], ws[-1][0]
+    tt = {r[0] for r in ws}
+    for r in d.get("cur_series") or []:
+        if t0 <= r[0] <= t1:
+            tt.add(r[0])
+    for r in d.get("wave_series") or []:
+        if t0 <= r[0] <= t1:
+            tt.add(r[0])
+    q = math.ceil(t0 / DP_STEP_S) * DP_STEP_S
+    while q < t1:
+        tt.add(q)
+        q += DP_STEP_S
+    out = sorted(tt)
+    if c and c.get("mode") == "plot" and hdg is not None:
+        plot = (c.get("plot") or {}).get(c.get("case", "wcf")) or []
+        pdirs = sorted({float(a) % 360 for a, _ in plot})
+        src = d.get("wind10_series") if d.get("wind10_series") and all(len(r) > 2 for r in d["wind10_series"]) \
+            else ws
+        dser = [(r[0], r[2]) for r in src if r[2] is not None]
+        extra = []
+        for a, b in zip(out, out[1:]):
+            ra, rb = dir_interp(dser, a), dir_interp(dser, b)
+            if ra is None or rb is None:
+                continue
+            ra, rb = (ra - hdg) % 360, (rb - hdg) % 360
+            sweep = (rb - ra + 180) % 360 - 180          # (por el camino corto, como se interpola)
+            if abs(sweep) < 1e-9:
+                continue
+            for p_ in pdirs:
+                f_ = ((p_ - ra) % 360) / sweep if sweep > 0 else -((ra - p_) % 360) / sweep
+                if 0 < f_ < 1:
+                    extra.append(a + (b - a) * f_)
+        out = sorted(set(out) | set(extra))
+    return out
 
 
 def _dp_headings_calc(c_, d_, t):
     """El uso del DP en la hora t con la proa a cada rumbo (cada 5°): [(rumbo, %)]. Para el rumbo recomendado."""
     v_ = dp_vessel_used(c_)
     case = c_.get("case", "wcf")
-    if c_.get("mode") != "plot" and dp_vessel_check(v_):
+    if (c_.get("mode") != "plot" and dp_vessel_check(v_)) or (c_.get("mode") == "plot" and dp_plots_check(c_.get("plot"))):
         return []
     out = []
     for h in range(0, 360, DP_HEAD_STEP):
@@ -15432,7 +15630,7 @@ def _dp_headings_calc(c_, d_, t):
         if c_.get("mode") == "plot":
             u = dp_plot_utilization(c_["plot"][case], w[0], w[1])
         else:
-            u = dp_utilization(v_, env, case)[0]
+            u = dp_utilization_env(v_, env, case)[0]
         if dp_bad(u):
             return []
         out.append((h, u))
@@ -15532,8 +15730,13 @@ def dp_cause(vessel, env):
 def _dp_proc_job(name, args):
     """Un cálculo DP pesado (en el proceso aparte o, si no se puede, aquí mismo). Los mismos números en los dos."""
     if name == "band":
-        v, spec, case, step, iters = args
-        return dp_limits_band(v, _dp_env_from_spec(spec), case, step=step, iters=iters, refine=True)
+        v, spec, case, step, iters = args[:5]
+        ref = args[5] if len(args) > 5 else True          # (la provisional, rápida y en gris: sin afinar)
+        if spec[0] == "grow" and isinstance(spec[1], dict) and spec[1].get("_alt"):   # (olas que no cuadran: la
+            bands = [dp_limits_band(v, dp_grow_env(e_), case, step=step, iters=iters, refine=ref)   # envolvente
+                     for e_ in dp_env_variants(spec[1])]                                        #  de las dos)
+            return dp_band_combine(*bands)
+        return dp_limits_band(v, _dp_env_from_spec(spec), case, step=step, iters=iters, refine=ref)
     if name == "limits":
         v, spec, case, step, iters = args
         return dp_limits(v, _dp_env_from_spec(spec), case, step=step, iters=iters)
@@ -15618,7 +15821,7 @@ def dp_env_async(key, vessel, env, case, cfg=None):
                     cfg_ = job[4] if len(job) > 4 else None
                     last_ = _DP_JOB["last"]
                     if cfg_ and not (last_ and last_[0] == cfg_):   # sin una de antes de este barco y sitio: primero
-                        coarse = dp_call("band", v_, ("grow", e_), c_, 30, 11)   # una rápida cada 30°, que se ve
+                        coarse = dp_call("band", v_, ("grow", e_), c_, 30, 11, False)   # una rápida cada 30°, que se ve
                         if _DP_JOB["want"] is job:                  # como provisional (gris, «updating»)
                             _DP_JOB["last"] = (cfg_, coarse)
                     if _DP_JOB["want"] is not job:
@@ -15687,18 +15890,20 @@ def dp_wind_chart_update(app):
 
 
 def dp_heading(app):
-    """El rumbo con el que se calcula el DP: solo un rumbo de verdad, el del giro / compás (NMEA) o el manual.
-    El rumbo sobre el fondo (COG) NO vale: en DP el barco puede estar parado apuntando a cualquier lado."""
-    mw = getattr(app, "map_win", None)
-    if mw is not None:
-        try:
-            h, src = mw.heading()
-            return h if src in ("NMEA", "manual") else None
-        except Exception:                                # noqa: BLE001
-            pass
+    """El rumbo con el que se calcula el DP: solo un rumbo de verdad, el del giro / compás (NMEA, reciente) o el
+    manual, según el interruptor GPS | MAN del mapa. Se lee del instrumento directamente: no hace falta que el mapa
+    se haya abierto. El rumbo sobre el fondo (COG) NO vale: en DP el barco puede estar parado apuntando a cualquier
+    lado; un rumbo NMEA caducado (más de INST_FRESH_S) tampoco."""
     c = app.st.cfg
     man = c.get("map_hdg_manual")
-    return float(man) % 360 if man is not None and c.get("map_hdg_mode", "manual") == "manual" else None
+    mode = c.get("map_hdg_mode")
+    if mode not in ("auto", "manual"):                   # (como el mapa: con un rumbo escrito, manual)
+        mode = "manual" if man is not None else "auto"
+    if mode == "manual" and man is not None:
+        return float(man) % 360
+    inst = getattr(app, "inst", None)
+    h = inst._get("hdg", time.time()) if inst is not None else None
+    return float(h) % 360 if h is not None and _fin(h) else None
 
 
 def dp_series(st, d, hdg):
@@ -15732,7 +15937,7 @@ def dp_series(st, d, hdg):
                 out = []
                 try:
                     dsub = {x: d_.get(x) for x in DP_DKEYS}
-                    hours = dp_series_times(d_, sorted({r[0] for r in d_["wind_series"]}))
+                    hours = dp_series_times(d_, c_, h_)
                     now = time.time()                  # primero las horas de cerca (las de los avisos y las que se
                     near = [t for t in hours if now - 6 * 3600 <= t <= now + 48 * 3600]   # ven al abrir)
                     rest = [t for t in hours if t not in set(near)]
@@ -15769,8 +15974,20 @@ def dp_alert_check(app):
         app._dp_alert = None
         return
     d, hdg = st.data, dp_heading(app)
-    if not d or hdg is None:
+    if not d:
         return
+    if hdg is None:                                      # (sin rumbo de verdad no hay DP: se dice una vez; el COG
+        if not getattr(app, "_dp_nohdg", False):         #  no lo sustituye)
+            dp_notify(app, "DP warnings paused: no heading (gyro / compass by NMEA, or typed on the map)", COL["dim"])
+        app._dp_nohdg = True
+        return
+    app._dp_nohdg = False
+    if not any(r[1] is not None for r in d.get("wind_series") or []):   # (ningún viento: no es «calculando»)
+        if not getattr(app, "_dp_nowind_all", False):
+            dp_notify(app, "DP could not be calculated: there is no wind forecast", COL["dim"])
+        app._dp_nowind_all = True
+        return
+    app._dp_nowind_all = False
     ser = dp_series(st, d, hdg)
     if not ser:                                          # (None: se está calculando; se mira en el próximo ciclo)
         return
@@ -15887,9 +16104,17 @@ def dp_vessel_used(c):
     f = float(c.get("calibrated") or 1.0) if dp_cal_valid(c) else 1.0
     if f == 1.0:
         return v
-    v = json.loads(json.dumps(v))
+    return dp_apply_fit(v, f)
+
+
+def dp_apply_fit(vessel, f):
+    """El barco con el factor de ajuste f. Bajar (f < 1: pérdidas que no estaban) vale para todos; subir, solo para
+    los propulsores con el empuje ESTIMADO por la potencia (la estimación puede quedarse corta): el empuje que da el
+    fabricante no se pasa de él (como mucho × DP_FIT_MAX_DOC)."""
+    v = json.loads(json.dumps(vessel))
     for th in v.get("thrusters", []):
-        th["efficiency"] = float(th.get("efficiency", 1.0)) * f
+        doc = th.get("thrust_kn") not in (None, "")
+        th["efficiency"] = float(th.get("efficiency", 1.0)) * (min(f, DP_FIT_MAX_DOC) if doc else f)
     return v
 
 

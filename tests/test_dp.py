@@ -360,12 +360,11 @@ def a25_envelope_never_invents_a_zone():
 
 
 @test
-def a31_turning_wind_is_checked_between_hours():
+def a31_common_timeline_every_15_min():
     d = _flat(T0)
-    d["wind_series"][1] = (T0 + 3600, 20, 180, None)            # 90° → 180° → 90°
-    tt = W.dp_series_times(d, [T0, T0 + 3600, T0 + 7200])
-    assert T0 + 1800 in tt and T0 + 900 in tt and len(tt) == 3 + 2 * 3, tt
-    assert W.dp_series_times(_flat(T0), [T0, T0 + 3600]) == [T0, T0 + 3600], "steady: only the forecast hours"
+    d["wave_series"].insert(1, [T0 + 1234, 3.0, 90, 8.0, None, None, None, None, None, None])
+    tt = W.dp_series_times(d)
+    assert T0 + 1234 in tt and T0 + 900 in tt and T0 + 2700 in tt, "wave times and every 15 min must be there"
 
 
 @test
@@ -439,7 +438,7 @@ def a71_a73_band_resumes_and_errors_are_not_results():
         if key not in W._DP_SER["partial"]:
             break
         time.sleep(0.05)
-    assert len(W.dp_series(st, d, 0.0)) == 4, "the whole band once resumed"
+    assert len(W.dp_series(st, d, 0.0)) == len(W.dp_series_times(d, c, 0.0)), "the whole band once resumed"
     orig = W.dp_call
     try:
         def boom(*a, **k):
@@ -447,7 +446,7 @@ def a71_a73_band_resumes_and_errors_are_not_results():
         W.dp_call = boom
         k2 = ("t", 1)
         assert W.dp_env_async(k2, SYM, {"wind": (10, 0)}, "intact")[1] is False
-        for _ in range(100):
+        for _ in range(600):                                      # (puede haber otra envolvente en marcha)
             if k2 in W._DP_ENV:
                 break
             time.sleep(0.05)
@@ -480,6 +479,188 @@ def a6_fit_factor_limited_and_checked():
     f, err, det = W.dp_calibrate(v, plot, W.dp_std_env(), "intact")
     assert f <= 1.0 + 1e-9 and det["at_cap"] and det["documented"], (f, det)
     assert det["cases"]["intact"]["mean"] == err and "over" in det["cases"]["intact"]
+
+
+# ------------------------------------------------------------------------------- auditoría V1.7 (una por punto)
+def _plot_notch(at=15, lo=10.0, hi=40.0, step=15):
+    pl = [[a, hi] for a in range(0, 360, step)]
+    for p_ in pl:
+        if p_[0] == at:
+            p_[1] = lo
+    return pl
+
+
+@test
+def b01_dtn_wind_direction_is_the_10_m_one():
+    F = {"rows": [{"t": T0 + i * 3600, "w10": [0, 22, 30], "w50": [90, 29, 35], "cur": [0, 0.5],
+                   "sea": [1, 0, 8, 1.8], "ww": [1, 0, 5], "sw": [0.2, 0, 12]} for i in range(3)]}
+    c = {"on": True, "mode": "plot", "case": "intact", "plot": {"intact": [[a, 20.0 if a in (0, 345, 15) else 40.0]
+                                                                         for a in range(0, 360, 15)]}}
+    got = []
+    for z in (10, 50):
+        d = W.dtn_overlay(dict(_flat(T0), now=T0 + 1800, wind=(20, 90, None)), F, "dtn", z=z)
+        sd = W.dp_state(_St(c), d, T0 + 1800, 0.0)
+        got.append((round(sd["wind"][0], 3), round(sd["wind"][1], 3), round(sd["u"], 2)))
+    assert got[0] == got[1] == (22.0, 0.0, 121.0), f"10 m and 50 m display must give the same DP: {got}"
+
+
+@test
+def b03_power_known_assumed_zero():
+    v = {"type": "supply", "loa": 60, "beam": 14, "draft": 5, "power_kw_max": 2000, "thrusters": [
+        {"name": "A1", "kind": "azimuth", "x": -25, "y": 0, "power_kw": 500, "thrust_kn": 75, "group": "A"},
+        {"name": "A2", "kind": "azimuth", "x": 25, "y": 0, "power_kw": 500, "thrust_kn": 75, "group": "A"},
+        {"name": "B1", "kind": "azimuth", "x": -22, "y": 0, "power_kw": 500, "thrust_kn": 75, "group": "B"},
+        {"name": "B2", "kind": "azimuth", "x": 22, "y": 0, "power_kw": 500, "thrust_kn": 75, "group": "B"}]}
+    st = _St({"on": True, "vessel": v, "mode": "model", "case": "wcf", "warn": 80, "alarm": 95})
+    W._DP_POOL["off"] = True
+    sd = W.dp_state(st, _flat(T0, wind=(8, 90)), T0 + 1800, 0.0)
+    assert sd["power_assumed"] and sd["level"] != "ok", f"assumed power: never green ({sd['u']:.0f} %, {sd['level']})"
+    ser = W._dp_series_calc(st.cfg["dp"], _flat(T0, wind=(8, 90)), 0.0, [T0 + 1800])
+    assert ser[0][2], "the band / warnings must also see it as uncertain"
+    st.cfg["dp"]["vessel"] = dict(v, power_kw_wcf=1000)
+    sd2 = W.dp_state(st, _flat(T0, wind=(8, 90)), T0 + 1800, 0.0)
+    assert not sd2["power_assumed"] and sd2["level"] == "ok", "written power: no longer assumed"
+    assert W.dp_utilization(dict(v, power_kw_wcf=0), {"wind": (8, 90)}, "wcf")[0] == math.inf, "0 kW = no thrust"
+    assert "more than" in (W.dp_vessel_check(dict(v, power_kw_wcf=3000)) or "")
+    assert "no group" in (W.dp_vessel_check(dict(v, power_kw_wcf={"X": 500})) or "")
+    assert W.dp_vessel_check(dict(v, power_kw_wcf={"A": 900, "B": 1000})) is None
+
+
+@test
+def b04_band_catches_peaks_between_samples():
+    c = {"on": True, "mode": "plot", "case": "intact", "plot": {"intact": _plot_notch()}}
+    for d1 in (20, 50):                                           # giro 10°→20° y 10°→50° en una hora
+        d = _flat(T0, wind=(13, 10), n=2)
+        d["wind_series"][1] = (T0 + 3600, 13, d1, None)
+        ser = W._dp_series_calc(c, d, 0.0, W.dp_series_times(d, c, 0.0))
+        mx = max(u for _, u, _ in ser)
+        assert mx >= 168, f"turning 10°→{d1}° through the 15° minimum: the peak (169 %) must be seen, max {mx:.0f}"
+    st = _St({"on": True, "vessel": SYM, "mode": "model", "case": "intact"})
+    d = _flat(T0, wind=(10, 0), cur=(0.2, 0.0), wave=(0.5, 8.0, 0), n=2)
+    d["wind_series"][1] = (T0 + 3 * 3600, 10, 0, None)
+    d["wave_series"] = [d["wave_series"][0], [T0 + 5400, 6.0, 90, 9.0] + [None] * 6,
+                        [T0 + 3 * 3600, 0.5, 0, 8.0] + [None] * 6]
+    ser = W._dp_series_calc(st.cfg["dp"], d, 0.0, W.dp_series_times(d))
+    u_pk = W.dp_utilization(SYM, W.dp_env_at(d, T0 + 5400, 0.0)[0], "intact")[0]
+    assert max(u for _, u, _ in ser) >= u_pk - 1e-6 > 50, "a wave peak between two wind hours must be seen"
+
+
+@test
+def b05_nmea_heading_without_the_map():
+    class Inst:
+        def __init__(self, age):
+            self.last = {"hdg": (123.0, time.time() - age)}
+        _get = W.Instruments._get if hasattr(W, "Instruments") else None
+
+    class App:
+        pass
+    a = App()
+    a.st = _St({})
+    a.st.cfg["map_hdg_mode"] = "auto"
+    for age, want in ((1, 123.0), (W.INST_FRESH_S + 60, None)):
+        a.inst = type("I", (), {"last": {"hdg": (123.0, time.time() - age)},
+                                "_get": lambda self, k, now: (self.last[k][0] if k in self.last
+                                                              and now - self.last[k][1] <= W.INST_FRESH_S else None)})()
+        assert W.dp_heading(a) == want, f"NMEA {age} s old → {want} (map never opened)"
+    a.st.cfg.update(map_hdg_mode="manual", map_hdg_manual=45)
+    assert W.dp_heading(a) == 45.0
+
+
+@test
+def b06_envelope_between_holding_directions_is_checked():
+    for ck in (1.5, 2.5):
+        eo = W.dp_grow_env({"wind": (0, 0), "current": (ck, 90), "waves": [(1.0, 9.0, 60)], "windsea": (0.5, 5.0, 0)})
+        b = W.dp_limits_band(SYM, eo, "intact", step=15, iters=11, refine=True)
+        for (d0, l0, h0), (d1, l1, h1) in zip(b, b[1:] + b[:1]):
+            span = (d1 - d0) % 360 or 360
+            if h0 <= 0 or h1 <= 0 or span < 2 * W.DP_REFINE_DEG:
+                continue
+            for f_ in (0.25, 0.5, 0.75):
+                dm, hi = (d0 + span * f_) % 360, h0 + (h1 - h0) * f_
+                assert W.dp_holds(SYM, eo(dm, hi - W.DP_ENV_TOL_KN), "intact"), \
+                    f"drawn limit {hi:.1f} kn at {dm:.1f}° must hold (within the 0.1 kn rounding)"
+
+
+@test
+def b07_waves_two_hypotheses():
+    d = _flat(T0, wind=(20, 0), wave=(4.0, 8.0, 90))
+    for r in d["wave_series"]:
+        r[4:10] = [0.2, 0, 0.2, 0, 8.0, 8.0]
+    env, _ = W.dp_env_at(d, T0 + 1800, 0)
+    alt = dict(env, waves=[(4.0, 8.0, 90.0)], windsea=(4.0, 8.0, 90.0))
+    u_alt = W.dp_utilization(SYM, alt, "intact")[0]
+    assert abs(W.dp_utilization_env(SYM, env, "intact")[0] - max(u_alt, W.dp_utilization(SYM, env, "intact")[0])) < 1e-9
+    assert u_alt > W.dp_utilization(SYM, env, "intact")[0], "here the total alone (beam) is the worse one"
+    d = _flat(T0, wave=(2.0, 8.0, 90))
+    for r in d["wave_series"]:
+        r[6:9] = [3.0, 90, 12.0]                                  # (swell 3 m, total 2 m, sin mar de viento)
+    env, _ = W.dp_env_at(d, T0 + 1800, 0)
+    assert env.get("_wave_mismatch") and env.get("_alt"), "one part bigger than the total: they do not match"
+
+
+@test
+def b08_fit_never_raises_maker_thrust():
+    v = copy.deepcopy(SYM)
+    v["thrusters"][0]["thrust_kn"] = 100
+    fv = W.dp_apply_fit(v, 1.5)
+    assert fv["thrusters"][0]["efficiency"] == 1.0 and fv["thrusters"][1]["efficiency"] == 1.5
+    assert W.dp_apply_fit(v, 0.8)["thrusters"][0]["efficiency"] == 0.8, "lowering is for every thruster"
+
+
+@test
+def b09_worst_failure_plot_cannot_beat_intact():
+    pl = {"intact": [[a, 20.0] for a in range(0, 360, 15)], "wcf": [[a, 40.0] for a in range(0, 360, 15)]}
+    assert "swapped" in (W.dp_plots_check(pl) or "")
+    sd = W.dp_state(_St({"on": True, "mode": "plot", "case": "wcf", "plot": pl}), _flat(T0, wind=(22, 0)), T0, 0.0)
+    assert sd["level"] == "none" and sd.get("plotbad"), "inconsistent plots: not calculated, grey"
+    assert W.dp_plots_check({"intact": pl["wcf"], "wcf": pl["intact"]}) is None
+
+
+@test
+def b10_pill_never_reuses_an_old_result():
+    c = {"on": True, "mode": "plot", "case": "intact", "warn": 99.9, "alarm": 100,
+         "plot": {"intact": [[a, 30.0] for a in range(0, 360, 15)]}}
+    d = _flat(T0, wind=(29.945, 0))
+    d["wind_series"][1] = (T0 + 3600, 33.0, 0, None)
+    u = [W.dp_state(_St(c), d, T0 + dt, 0.0)["u"] for dt in (0, 200)]
+    assert u[0] < 100 < u[1], f"200 s later, with more wind, the pill must change ({u})"
+
+
+@test
+def b11_warnings_say_no_wind_and_no_heading():
+    said = []
+    orig = W.dp_notify
+    try:
+        W.dp_notify = lambda app, msg, col: said.append(msg)
+
+        class App:
+            pass
+        a = App()
+        a.st = _St({"on": True, "mode": "plot", "case": "intact", "notify": True,
+                    "plot": {"intact": [[x, 30.0] for x in range(0, 360, 15)]}})
+        a.st.data = dict(_flat(T0), wind_series=[])
+        a.st.cfg.update(map_hdg_mode="manual", map_hdg_manual=10)
+        W.dp_alert_check(a)
+        a.st.cfg.update(map_hdg_mode="auto", map_hdg_manual=None)
+        a.inst = None
+        a.st.data = _flat(T0)
+        W.dp_alert_check(a)
+    finally:
+        W.dp_notify = orig
+    assert any("no wind forecast" in m for m in said) and any("no heading" in m for m in said), said
+
+
+@test
+def b12_profile_text_zones_and_nan_group():
+    v = copy.deepcopy(SYM)
+    v["thrusters"][4]["forbidden"] = [["80", "100"]]
+    n = W.dp_vessel_norm(v)
+    assert W.dp_vessel_check(n) is None and math.isfinite(W.dp_utilization(n, {"wind": (20, 90)}, "intact")[0])
+    v["thrusters"][4]["forbidden"] = [["a", "b"]]
+    assert "no-go" in (W.dp_vessel_check(W.dp_vessel_norm(v)) or "")
+    v = copy.deepcopy(SYM)
+    v["thrusters"][0]["group"] = NAN
+    assert "group" in (W.dp_vessel_check(v) or "")
 
 
 def main():
