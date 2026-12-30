@@ -5976,7 +5976,7 @@ COLOR_PRESETS = ["#4dd0c8", "#26c6da", "#5aa9ff", "#7986cb", "#b388ff", "#f48fb1
 
 
 # ============================================================ ayuda y autor ===
-APP_VERSION = "1.11"
+APP_VERSION = "1.12"
 APP_AUTHOR = "John Urrecheaga"
 APP_COMPANY = "Gaeaquatic"
 
@@ -12615,8 +12615,11 @@ until then the old rose is grey with no «max X kn», and the recommended headin
 now every time it is drawn (if it no longer holds, it is taken away). Each rose belongs to the conditions of one minute: one worked out
 for almost the same conditions is shown as current only after it has been checked point by point with this minute's
 (it must hold at the «from», 0 too, and at the «up to» of every direction); until then it is grey. The next minute is
-checked ahead of time. The «max» and «from» the pill writes are also checked with the conditions of this very instant
-and must not contradict the %; if not, they are taken away and the rose turns grey.
+checked ahead of time. If the start of the minute does not have the same data as now (the current or a sea appears
+or goes, the kind of sea changes), the rose is the one of this instant instead. The «max» and «from» the pill writes
+are also checked with the conditions of this very instant and must not contradict the %; if not, they are taken
+away, the rose turns grey and the rose of this instant is worked out. If even that one cannot certify the limit on
+the side of the wind (it is interpolated), the pill says so instead of «updating».
 Between two calculated directions the limit written on the pill has 0.1 kn taken off and a «≈». Limits are written
 with one decimal, «max» rounded down and «from» rounded up. The warnings also say when the wind forecast has ended,
 starts later than now, or does not reach the hours asked for.<br>
@@ -13108,8 +13111,11 @@ antes sale en gris sin «max X kn», y el rumbo recomendado se comprueba con las
 dibuja (si ya no vale, se quita). Cada rosa es la de las condiciones de un minuto: una calculada para condiciones
 casi iguales se da por vigente solo después de comprobarla punto por punto con las de este minuto (tiene que aguantar
 en el «desde», también 0, y en el «hasta» de cada dirección); mientras, en gris. El minuto siguiente se comprueba por
-adelantado. El «max» y el «desde» de la pastilla se comprueban además con las condiciones de este mismo instante y no
-pueden contradecir el %; si no, se quitan y la rosa pasa a gris. Entre dos direcciones calculadas, el
+adelantado. Si el comienzo del minuto no tiene los mismos datos que ahora (aparece o falta la corriente o una mar,
+cambia el tipo de mar), la rosa es la de este instante. El «max» y el «desde» de la pastilla se comprueban además
+con las condiciones de este mismo instante y no pueden contradecir el %; si no, se quitan, la rosa pasa a gris y se
+calcula la de este instante. Si ni esa puede dar por bueno el límite del lado del viento (es interpolado), la
+pastilla lo dice en vez de «updating». Entre dos direcciones calculadas, el
 límite de la pastilla lleva 0.1 kn menos y un «≈». Los límites se escriben con un decimal, «max» hacia abajo y «desde»
 hacia arriba. Los avisos dicen también si el pronóstico de viento se acabó, empieza más tarde que ahora o no llega a
 las horas pedidas.<br>
@@ -15523,6 +15529,15 @@ def dp_wind10(d):
     return [(r[0], r[1], r[2]) for r in d.get("wind_series") or []]
 
 
+def _dp_env_struct(env):
+    """Qué datos hay (no cuánto valen): viento, corriente, mares, hipótesis de olas, lo que falta o no vale. Si
+    cambia entre el comienzo del minuto y este instante, la rosa del minuto no sirve como referencia."""
+    return (bool(env.get("wind")), bool(env.get("current")), len(env.get("waves") or ()), bool(env.get("windsea")),
+            bool(env.get("_total_only")), bool(env.get("_alt")), bool(env.get("_wave_mismatch")),
+            bool(env.get("_derived")), tuple(sorted(env.get("_missing") or ())),
+            tuple(sorted(env.get("_invalid") or ())))
+
+
 def dp_env_variants(env):
     """El entorno y, si las olas no cuadran (total frente a partes), también la otra hipótesis: la total sola, con su
     dirección y periodo. No se sabe cuál es la buena: se calculan las dos y vale la peor."""
@@ -15599,7 +15614,9 @@ def dp_state(st, d, t, hdg):
         return None
     case, mode = c.get("case", "wcf"), c.get("mode", "model")
     env, ab = dp_env_at(d, t, hdg)
-    key = (id(d), round(hdg, 1), _dp_env_sig(env), dp_ckey(c))   # (se reutiliza SOLO con los mismos datos de
+    key = (id(d), round(hdg, 1), _dp_env_sig(env), dp_ckey(c),   # (se reutiliza SOLO con los mismos datos de
+           math.floor(t / 60), _DP_VER["rev"])                   #  entrada, el mismo minuto de la rosa y sin
+    #  rosas nuevas desde entonces)
     if key in _DP_MEMO:                                          #  entrada: otro minuto con otro viento, otro
         return _DP_MEMO[key]                                     #  cálculo; id(d): otro pronóstico / punto)
     if len(_DP_MEMO) > 400:
@@ -15652,7 +15669,20 @@ def dp_state(st, d, t, hdg):
             e_ = env if tt == t else dp_env_at(d, tt, hdg)[0]
             q_ = _dp_env_qsig(e_)
             return e_, ("env", q_, ck_), ("envx", q_, _dp_env_sig(e_), ck_)
-        env_r, ekey, xkey = keys(tm)
+        env_m, ekey_m, xkey_m = keys(tm)
+        pin = _DP_VER["pin"].get(xkey_m)                 # (un instante de este minuto que hace de referencia)
+        st_now = _dp_env_struct(env)
+        if pin is not None and _dp_env_struct(env if pin == t else dp_env_at(d, pin, hdg)[0]) == st_now:
+            ref_t = pin                                  # (la del minuto ya se rechazó, o no tenía los mismos datos:
+            out["rose_ref"] = "instant"                  #  la de ese instante, para el resto del minuto)
+        elif _dp_env_struct(env_m) != st_now:            # el minuto no tiene los mismos datos que este instante
+            if len(_DP_VER["pin"]) > 200:                #  (aparece o falta la corriente, cambia el tipo de mar…):
+                _DP_VER["pin"].clear()                   #  la rosa es la de ESTE instante, no la del minuto
+            _DP_VER["pin"][xkey_m] = ref_t = t
+            out["rose_ref"] = "instant"
+        else:
+            ref_t = tm
+        env_r, ekey, xkey = (env_m, ekey_m, xkey_m) if ref_t == tm else keys(ref_t)
         base = _DP_ENV.get(ekey)
         base = base if isinstance(base, list) and base else None
         exact_ = isinstance(_DP_ENV.get(xkey), list)
@@ -15684,9 +15714,15 @@ def dp_state(st, d, t, hdg):
     out["lim_lo"] = dp_band_at(rel, wind[1])[0] if rel and fresh and out["env_lo"] else 0.0
     if mode == "model" and rel and fresh and \
             not dp_env_verify(v, env, case, wind[1], out["lim"], out["lim_lo"], out["u"]):
-        out.update(lim=None, lim_lo=0.0, stale=True, pending=True, env_unverified=True)   # (lo que escribiría la
-        _DP_VER["failed"][xkey] = time.time()             #  pastilla no vale con las condiciones de ESTE instante:
-        dp_env_async(xkey, v, env_r, case, cfg_, alias=ekey)   #  sin «max», gris, y la rosa exacta del minuto)
+        if xkey[2] == _dp_env_sig(env):                   # la rosa ES la de este instante y aun así el límite de
+            out.update(lim=None, lim_lo=0.0, lim_uncertain=True)   # esta dirección (interpolado) no se puede dar
+        else:                                             #  por bueno: se dice, sin «updating» que no acaba
+            out.update(lim=None, lim_lo=0.0, stale=True, pending=True, env_unverified=True)   # (no vale con las
+            if len(_DP_VER["pin"]) > 200:                 #  condiciones de ESTE instante: sin «max», gris, y se
+                _DP_VER["pin"].clear()                    #  calcula la rosa de este instante, que pasa a ser la
+            _DP_VER["pin"][xkey_m] = t                    #  referencia hasta que llegue)
+            _, ek_i, xk_i = keys(t)
+            dp_env_async(xk_i, v, env, case, cfg_, alias=ek_i)
     lv = dp_level(out["u"], c, t)
     out["floor_warn"] = bool(out.get("wcf_incomplete") or (mode == "model" and (
         miss or env.get("_wave_mismatch") or out.get("power_assumed"))))        # (en modo plot, las olas y la
@@ -16074,6 +16110,7 @@ def dp_env_async(key, vessel, env, case, cfg=None, alias=None):
                 _DP_ENV[k_] = rel
                 if len(job) > 5 and job[5] and not (isinstance(rel, tuple) and rel[0] == "error"):
                     _DP_ENV[job[5]] = rel                # (y pasa a ser la de su escalón: la base que se verifica)
+                _DP_VER["rev"] += 1                      # (una rosa nueva: el estado de la pastilla se rehace)
                 if _DP_JOB["want"] is job:
                     _DP_JOB["want"] = None
                     return
@@ -16090,7 +16127,7 @@ def dp_env_async(key, vessel, env, case, cfg=None, alias=None):
 
 
 
-_DP_VER = {"queue": [], "thread": None, "failed": {}, "busy": None}
+_DP_VER = {"queue": [], "thread": None, "failed": {}, "busy": None, "rev": 0, "pin": {}}
 
 
 def dp_band_verify(vessel, rel, env, case):
@@ -16131,6 +16168,7 @@ def dp_env_verify_async(xkey, base, vessel, env, case, front=True):
                     ok_ = False
                 if ok_:
                     _DP_ENV[k_] = b_
+                    _DP_VER["rev"] += 1
                 else:
                     if len(_DP_VER["failed"]) > 200:
                         _DP_VER["failed"].clear()
@@ -19211,6 +19249,8 @@ class MapWindow(Frameless):
                 l2 += "\nno " + " / ".join(sd["missing"]) + " data: load incomplete"
             if sd.get("waves_derived"):
                 l2 += "\nwaves partly estimated (from the total)"
+            if sd.get("lim_uncertain"):
+                l2 += "\nlimit from this side: not certain (see the rose)"
             if sd.get("env_error"):
                 l2 += "\nenvelope: calculation error (retrying)"
             if sd.get("wave_mismatch"):

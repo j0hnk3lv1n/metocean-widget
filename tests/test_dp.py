@@ -1009,6 +1009,101 @@ def e03_manual_without_value_says_gyro():
     assert W.dp_heading_src(a) == (123.4, "NMEA")
 
 
+# ------------------------------------------------------------------------------ auditoría V1.11 (una por punto)
+def _fc(ts, currents):
+    """Pronóstico sintético del auditor: viento 10 kn de 090°, sin olas, corriente hacia 090° (de 270°)."""
+    return {"wind_series": [(t, 10.0, 90.0, 10.0) for t in ts],
+            "cur_series": [(t, (cu, 90.0), None) for t, cu in currents],
+            "wave_series": [[t, 0, 0, 0, 0, 0, 0, 0, 0, 0] for t in ts], "pos": (0, 0), "off": 0, "wind_z": 10}
+
+
+def _rose(c, d, t):
+    e = W.dp_env_at(d, t, 0.0)[0]
+    b = W._dp_proc_job("band", (TWO_AZ, ("grow", e), "intact", 15, 11))
+    ck = W.dp_ckey(c, levels=False)
+    q = W._dp_env_qsig(e)
+    return e, b, ("envx", q, W._dp_env_sig(e), ck), ("env", q, ck)
+
+
+def _drawn(sd, deg):
+    return [kn for a, kn in sd.get("env") or [] if abs(a - deg) < 1e-6]
+
+
+def _reset_dp():
+    for k_ in ("queue",):
+        W._DP_VER[k_].clear()
+    W._DP_VER["failed"].clear()
+    W._DP_VER.get("pin", {}).clear()
+    W._DP_ENV.clear()
+    W._DP_MEMO.clear()
+    W._DP_JOB["last"] = None
+
+
+@test
+def f01_rose_reference_must_have_the_same_data_as_now():
+    W._DP_POOL["off"] = True
+    _reset_dp()
+    c = {"on": True, "vessel": TWO_AZ, "mode": "model", "case": "intact", "warn": 99.9, "alarm": 100}
+    ts = (T0 + 3600, T0 + 7200, T0 + 10800)
+    d = _fc(ts, [(t + 20, 2.0) for t in ts])
+    e0, b0, k0, a0 = _rose(c, d, T0 + 3600)
+    e1, b1, k1, a1 = _rose(c, d, T0 + 3620)
+    assert "current" in (e0.get("_missing") or []) and e1.get("current"), "current appears inside the minute"
+    W._DP_ENV[k0] = W._DP_ENV[a0] = b0
+    st = _St(c)
+    sd = W.dp_state(st, d, T0 + 3620, 0.0)
+    dr = _drawn(sd, 270)
+    assert sd.get("stale") or not dr or max(dr) <= W.dp_band_at(b1, 270)[1] + 1e-6, \
+        f"rose without the current shown as current: {max(dr) if dr else None} kn at 270° (u {sd['u']:.1f} %)"
+    W._DP_ENV[k1] = b1                                    # (la buena ya está; los datos de ahora no cambian)
+    sd2 = W.dp_state(st, d, T0 + 3660, 0.0)
+    dr2 = _drawn(sd2, 270)
+    assert not sd2.get("stale") and dr2 and max(dr2) <= W.dp_band_at(b1, 270)[1] + 1e-6, \
+        f"next minute must use the right rose without clearing anything ({sd2.get('stale')}, {dr2})"
+
+
+@test
+def f02_rejected_rose_asks_for_the_exact_one():
+    W._DP_POOL["off"] = True
+    _reset_dp()
+    c = {"on": True, "vessel": TWO_AZ, "mode": "model", "case": "intact", "warn": 99.9, "alarm": 100}
+    ts = (T0 + 3600, T0 + 3630, T0 + 3660)
+    d = _fc(ts, list(zip(ts, (2.11, 2.14, 2.14))))
+    e0, b0, k0, a0 = _rose(c, d, T0 + 3600)
+    e1, b1, k1, a1 = _rose(c, d, T0 + 3630)
+    W._DP_ENV[k0] = W._DP_ENV[a0] = b0
+    st = _St(c)
+    sd = W.dp_state(st, d, T0 + 3630, 0.0)
+    assert sd.get("lim") is None or sd.get("lim_lo", 0) > 4, "the false «from 0» must not be published"
+
+    def ready():
+        s_ = W.dp_state(st, d, T0 + 3630, 0.0)                # (SIEMPRE en el mismo instante: cursor quieto)
+        return not s_.get("stale") and not s_.get("pending")
+    assert _wait(ready), "with the cursor fixed, the right rose must arrive (no endless «updating»)"
+    sd = W.dp_state(st, d, T0 + 3630, 0.0)
+    want = W.dp_band_at(b1, 90)
+    assert sd.get("lim_lo") is not None and sd["lim_lo"] > 4 and abs(sd["lim_lo"] - want[0]) < 0.11, (sd, want)
+    assert sd["u"] < 100 and sd["lim_lo"] <= 10 <= (sd.get("lim") or 0), "the % and the band must agree"
+
+
+@test
+def f03_real_worker_flow_settles():
+    W._DP_POOL["off"] = True
+    _reset_dp()
+    c = {"on": True, "vessel": TWO_AZ, "mode": "model", "case": "intact", "warn": 99.9, "alarm": 100}
+    ts = (T0 + 3600, T0 + 7200, T0 + 10800)
+    d = _fc(ts, list(zip(ts, (2.0, 2.3, 2.6))))
+    st = _St(c)
+    for t in (T0 + 3630, T0 + 3690, T0 + 3750):              # (tres minutos, sin rosas precargadas)
+        assert _wait(lambda: not W.dp_state(st, d, t, 0.0).get("stale")), f"rose for t={t - T0} never settles"
+        sd = W.dp_state(st, d, t, 0.0)
+        e_ = W.dp_env_at(d, t, 0.0)[0]
+        if sd.get("lim") is not None:                         # lo publicado aguanta con las condiciones de ESE
+            eo = W.dp_grow_env(e_)                            #  instante, y no contradice el %
+            assert W.dp_holds(TWO_AZ, eo(90, sd["lim"]), "intact"), (t - T0, sd["lim"])
+            assert W.dp_holds(TWO_AZ, eo(90, sd.get("lim_lo") or 0.0), "intact"), (t - T0, sd.get("lim_lo"))
+            assert not (sd["u"] >= 100 and sd.get("lim_lo", 0) <= 10 <= sd["lim"]), sd
+
 def main():
     t0, bad = time.time(), 0
     for fn in RESULTS:
