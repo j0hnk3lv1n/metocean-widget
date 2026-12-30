@@ -663,6 +663,150 @@ def b12_profile_text_zones_and_nan_group():
     assert "group" in (W.dp_vessel_check(v) or "")
 
 
+# ------------------------------------------------------------------------------- auditoría V1.8 (una por punto)
+TWO_AZ = {"type": "supply", "loa": 80, "beam": 18, "draft": 5, "wind_centroid_x": 1, "thrusters": [
+    {"name": "AZ1", "kind": "azimuth", "x": -25, "y": -4, "power_kw": 1000, "thrust_kn": 100, "group": "P"},
+    {"name": "AZ2", "kind": "azimuth", "x": 25, "y": 4, "power_kw": 1000, "thrust_kn": 100, "group": "S"}]}
+
+
+@test
+def c01_unknown_wcf_power_is_never_green():
+    v = {"type": "supply", "loa": 80, "beam": 18, "draft": 5, "wind_centroid_x": 0, "thrusters": [
+        {"name": "P", "kind": "main", "x": -10, "y": 0, "power_kw": 1000, "thrust_kn": 150, "group": "P"},
+        {"name": "S", "kind": "main", "x": -10, "y": 0, "power_kw": 1000, "thrust_kn": 150, "group": "S"}]}
+    assert W.dp_power_status(v, "wcf") == "unknown" and W.dp_power_status(v, "intact") == "known"
+    st = _St({"on": True, "vessel": v, "mode": "model", "case": "wcf", "warn": 80, "alarm": 95})
+    W._DP_POOL["off"] = True
+    sd = W.dp_state(st, _flat(T0, wind=(20, 0)), T0 + 1800, 0.0)
+    assert sd["power_status"] == "unknown" and sd["level"] != "ok", (sd["u"], sd["level"])
+    assert W._dp_series_calc(st.cfg["dp"], _flat(T0, wind=(20, 0)), 0.0, [T0])[0][2], "band: uncertain too"
+    assert W.dp_power_status(dict(v, power_kw_wcf={"P": 900}), "wcf") == "unknown", "one group missing: unknown"
+    assert W.dp_power_status(dict(v, power_kw_wcf=900), "wcf") == "known"
+    assert W.dp_power_status(dict(v, power_kw_max=2000), "wcf") == "assumed"
+
+
+@test
+def c02_fit_uses_every_plot_direction():
+    v = copy.deepcopy(TWO_AZ)
+    for dirs in (range(5, 360, 30), range(0, 360, 45)):
+        pl = [[a, 20.0] for a in dirs]
+        f, err, det = W.dp_calibrate(v, pl, W.dp_std_env(), "intact")
+        x = det["cases"]["intact"]
+        assert x["used"] == x["of"] == len(pl), f"{x['used']} of {len(pl)} directions compared"
+    pl = [[a, 30.0] for a in range(0, 360, 10)]
+    pl[1][1] = 5.0                                               # (un mínimo a 10°)
+    f, err, det = W.dp_calibrate(v, pl, W.dp_std_env(), "intact")
+    assert det["cases"]["intact"]["used"] == 36
+    lim10 = dict(W.dp_limits(W.dp_apply_fit(v, f), W.dp_std_env(), "intact", iters=11, dirs=[10.0]))[10.0]
+    assert det["cases"]["intact"]["max"] >= abs(lim10 - 5.0) - 0.05, "the 10° point must be compared at 10°"
+
+
+@test
+def c03_alternative_total_sea_stays_in_the_rose():
+    d = _flat(T0, wind=(10, 0), cur=(0.0, 0.0), wave=(4.0, 8.0, 90))
+    for r in d["wave_series"]:
+        r[4:10] = [0.2, 0, 0.2, 0, 8.0, 8.0]
+    env, _ = W.dp_env_at(d, T0 + 1800, 0)
+    assert env.get("_alt", {}).get("_total_only"), "the total-alone hypothesis is a fixed total"
+    u0 = max(W.dp_utilization(TWO_AZ, W.dp_grow_env(e_)(0, 0.0), "intact")[0] for e_ in W.dp_env_variants(env))
+    band = W._dp_proc_job("band", (TWO_AZ, ("grow", env), "intact", 15, 11, False))
+    lo, hi = W.dp_band_at(band, 0)
+    assert u0 >= 100 and hi == 0.0, f"with the 4 m total kept, 0 kn needs {u0:.0f} %: the bow cannot be a band"
+
+
+@test
+def c04_band_and_warnings_follow_the_exact_heading():
+    W._DP_POOL["off"] = True
+    c = {"on": True, "mode": "plot", "case": "intact", "warn": 99, "alarm": 100, "notify": True, "notify_h": 6,
+         "plot": {"intact": _plot_notch(lo=10.0, hi=40.0)}}
+    now = time.time()
+    d = dict(_flat(now - 3600, wind=(10.3, 15), n=12), off=0)
+    st = _St(c)
+    st.data = d
+    k49 = (id(d), round(0.49, 1), W.dp_ckey(c, levels=False))
+    W._DP_SER["cache"][k49] = [(t, 88.0, False) for t in W.dp_series_times(d, c, 0.49)]
+    assert W.dp_series(st, d, 0.0) is None or W._DP_SER["cache"].get(k49) is not W.dp_series(st, d, 0.0)
+    said = []
+    orig = W.dp_notify
+    try:
+        W.dp_notify = lambda app, msg, col: said.append(msg)
+
+        class App:
+            pass
+        a = App()
+        a.st = st
+        a.st.cfg.update(map_hdg_mode="manual", map_hdg_manual=0.0)
+        a._dp_alert = None
+        W.dp_alert_check(a)
+    finally:
+        W.dp_notify = orig
+    assert any("RED now" in m for m in said), f"heading 0°: 106 % now must warn RED ({said})"
+
+
+@test
+def c05_old_rose_and_heading_are_not_shown_as_current():
+    e1 = {"wind": (10, 0), "current": (0.0, 90), "waves": []}
+    e2 = {"wind": (10, 0), "current": (3.0, 90), "waves": []}
+    assert W._dp_env_qsig(e1) != W._dp_env_qsig(e2), "another current = another envelope"
+    c = {"on": True, "mode": "plot", "case": "intact", "warn": 50, "alarm": 80,
+         "plot": {"intact": [[a, 40.0 if a == 0 else 10.0] for a in range(0, 360, 45)]}}
+    orig = W.dp_headings_async
+    try:
+        W.dp_headings_async = lambda c_, d_, t_: [(0, 25.0)] + [(h, 400.0) for h in range(5, 360, 5)]
+        sd = W.dp_state(_St(c), _flat(T0, wind=(20, 90)), T0 + 1800, 180.0)
+    finally:
+        W.dp_headings_async = orig
+    assert sd.get("best") is None and sd.get("best_stale"), f"000° now needs 400 %: not recommended ({sd.get('best')})"
+
+
+@test
+def c06_expired_forecast_warns():
+    said = []
+    orig = W.dp_notify
+    try:
+        W.dp_notify = lambda app, msg, col: said.append(msg)
+
+        class App:
+            pass
+        a = App()
+        a.st = _St({"on": True, "mode": "plot", "case": "intact", "notify": True,
+                    "plot": {"intact": [[x, 30.0] for x in range(0, 360, 15)]}})
+        a.st.data = dict(_flat(time.time() - 12 * 3600, n=11), off=0)
+        a.st.cfg.update(map_hdg_mode="manual", map_hdg_manual=10)
+        W.dp_alert_check(a)
+    finally:
+        W.dp_notify = orig
+    assert any("forecast ended" in m for m in said), said
+
+
+@test
+def c07_group_number_and_text_clash():
+    v = copy.deepcopy(TWO_AZ)
+    v["thrusters"][0]["group"], v["thrusters"][1]["group"] = 1, "1"
+    assert "number and as text" in (W.dp_vessel_check(W.dp_vessel_norm(v)) or "")
+    v["thrusters"][0]["group"], v["thrusters"][1]["group"] = 1, 2
+    n = W.dp_vessel_norm(v)
+    assert W.dp_vessel_check(n) is None and W.dp_groups(n) == ["1", "2"]
+
+
+@test
+def c08_dp_ignores_the_displayed_height_series():
+    d = dict(_flat(T0, wind=(22, 0)), wind10_series=[(T0 + i * 3600, 22.0, 0.0) for i in range(3)], wind_z=50)
+    d["wind_series"] = [(r[0], NAN, r[2], None) for r in d["wind_series"]]
+    env, _ = W.dp_env_at(d, T0 + 1800, 0)
+    assert not env.get("_invalid") and abs(env["wind"][0] - 22) < 1e-9, env
+
+
+@test
+def c09_published_rose_limit_holds():
+    eo = W.dp_grow_env({"wind": (20, 0), "current": (0.0, 0), "waves": []})
+    b = W.dp_limits_band(TWO_AZ, eo, "intact", step=15, iters=11, refine=True)
+    bad = [a / 4 for a in range(0, 1440) if W.dp_band_at(b, a / 4)[1] > 0
+           and not W.dp_holds(TWO_AZ, eo(a / 4, W.dp_band_at(b, a / 4)[1]), "intact")]
+    assert len(bad) <= 1440 * 0.01, f"published limits that do not hold: {len(bad)} of 1440 ({bad[:5]})"
+    print(f"      (c09: {len(bad)} of 1440 published limits do not hold)")
+
+
 def main():
     t0, bad = time.time(), 0
     for fn in RESULTS:
