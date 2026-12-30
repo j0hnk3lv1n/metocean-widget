@@ -4853,7 +4853,10 @@ def dp_plot_check(plot):
 
 
 def dp_plot_limit(plot, frm):
-    """Viento límite (kn) de la plot para una dirección, interpolando (la tabla da la vuelta a 360°)."""
+    """Viento límite (kn) de la plot para una dirección, interpolando (la tabla da la vuelta a 360°). Una dirección
+    que no es un número: NaN (nunca el límite de un punto cualquiera)."""
+    if not _fin(frm):
+        return float("nan")
     pts = sorted((float(d) % 360, float(v)) for d, v in plot)
     f = frm % 360
     for i in range(len(pts)):
@@ -4885,8 +4888,8 @@ def dp_plots_check(plot):
 
 
 def dp_plot_utilization(plot, wind_kn, frm):
-    if dp_plot_check(plot):                              # (una plot que no sirve: sin calcular, nunca verde)
-        return float("nan")
+    if dp_plot_check(plot) or not (_fin(wind_kn) and _fin(frm)):   # (una plot que no sirve, o un viento / rumbo
+        return float("nan")                                          #  que no son números: sin calcular, gris)
     lim = dp_plot_limit(plot, frm)
     if not math.isfinite(lim) or lim <= 0:
         return float("nan")
@@ -5973,7 +5976,7 @@ COLOR_PRESETS = ["#4dd0c8", "#26c6da", "#5aa9ff", "#7986cb", "#b388ff", "#f48fb1
 
 
 # ============================================================ ayuda y autor ===
-APP_VERSION = "1.9"
+APP_VERSION = "1.10"
 APP_AUTHOR = "John Urrecheaga"
 APP_COMPANY = "Gaeaquatic"
 
@@ -11367,8 +11370,10 @@ class DpDialog(Dialog):
                   "dp_class": self.cls.currentData()})                                  #  viento: igual)
         try:
             pw_ = dp_parse_pwcf(self.pwcf.text())
-        except ValueError:
+        except ValueError as ex:
             if strict:
+                if "twice" in str(ex):
+                    raise ValueError(f"After losing a group: {ex}. Write each group once.")
                 raise ValueError(f"«{self.pwcf.text()}» is not a power: write one number (kW) for any group, "
                                  "or one per group, e.g. «PS=4000, SB=4000».")
             pw_ = None
@@ -11725,8 +11730,8 @@ class DpDialog(Dialog):
             return
         try:
             with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-            if "thrusters" in data:                      # (un perfil suelto, sin envoltorio)
+                data = json.load(f, object_pairs_hook=_json_no_dupes)   # (una clave repetida: se dice, no se
+            if "thrusters" in data:                      # (un perfil suelto, sin envoltorio)       elige una)
                 data = {"vessel": data}
             if data.get("vessel"):
                 data["vessel"] = dp_vessel_norm(data["vessel"])
@@ -12598,15 +12603,20 @@ all, or no heading, also gets its own grey warning.<br>
 as a step. Between two directions that hold, what it draws is checked at ¼, ½ and ¾ of the way; where it does not
 hold, that direction is worked out too. Its limits are rounded inwards.<br>
 <b>Heading.</b> The DP takes the gyro / compass straight from the NMEA input (it does not need the map open); an old
-heading (no news for a while) does not count, and the COG never replaces it. The DP band belongs to the exact
-heading (to 0.1°): when the heading changes, the old band is shown faded until the new one is ready, and the
-warnings always check «now» with the exact calculation of the pill.<br>
+heading (no news for a while) does not count, and the COG never replaces it; a typed heading that is not a number
+does not count either. The DP band is worked out for cells of 0.1° of heading, and each one covers the whole cell:
+it takes the worst of its edges (with a plot, the lowest limit inside it), so a heading inside the same cell can never
+hide a warning. When the heading moves to another cell, the old band is shown faded until the new one is ready, and
+the warnings always check «now» with the exact calculation of the pill.<br>
 <b>Up to date.</b> The rose and the recommended heading belong to their inputs (wind, current, each sea): when one of
 them changes by more than about 0.1 kn of current, 0.5 kn of wind, 2°, 0.05 m or 0.5 s, they are worked out again;
 until then the old rose is grey with no «max X kn», and the recommended heading is checked against the conditions of
-now every time it is drawn (if it no longer holds, it is taken away). Between two calculated directions the limit
-written on the pill has 0.1 kn taken off and a «≈». The warnings also say when the wind forecast has ended or does
-not reach the hours asked for.<br>
+now every time it is drawn (if it no longer holds, it is taken away). Inside one of those steps the rose is still
+checked: the «max» (and «from») the pill would write must hold with the exact conditions of now, and must not
+contradict the %; if not, it is taken away, the rose turns grey and is worked out again for the exact conditions.
+Between two calculated directions the limit written on the pill has 0.1 kn taken off and a «≈». Limits are written
+with one decimal, «max» rounded down and «from» rounded up. The warnings also say when the wind forecast has ended,
+starts later than now, or does not reach the hours asked for.<br>
 <b>Fit to the plot.</b> The calculation is compared with the plot in every one of its directions, as they are; the
 window says how many were compared, and with fewer than all of them there is no fit.</p>
 <h3>Heading</h3>
@@ -13084,12 +13094,18 @@ esa dirección también se calcula. Sus límites se redondean hacia dentro.<br>
 <b>Rumbo.</b> El DP toma el giro / compás directamente de la entrada NMEA (no hace falta abrir el mapa); un rumbo viejo
 (sin noticias hace rato) no vale, y el COG nunca lo sustituye. La banda DP es la del rumbo exacto (a 0.1°): al cambiar
 de rumbo, la de antes se ve atenuada hasta que está la nueva, y los avisos comprueban siempre «ahora» con el cálculo
-exacto de la pastilla.<br>
+exacto de la pastilla. Un rumbo escrito que no es un número tampoco vale. La banda se calcula por celdas de 0.1° de
+rumbo y cada una cubre toda su celda (lo peor de sus bordes; con plot, el límite más bajo dentro): otro rumbo de la
+misma celda nunca puede esconder un aviso.<br>
 <b>Al día.</b> La rosa y el rumbo recomendado son los de sus entradas (viento, corriente, cada mar): cuando una cambia
 más de unos 0.1 kn de corriente, 0.5 kn de viento, 2°, 0.05 m o 0.5 s, se vuelven a calcular; mientras, la rosa de
 antes sale en gris sin «max X kn», y el rumbo recomendado se comprueba con las condiciones de ahora cada vez que se
-dibuja (si ya no vale, se quita). Entre dos direcciones calculadas, el límite de la pastilla lleva 0.1 kn menos y un
-«≈». Los avisos dicen también si el pronóstico de viento se acabó o no llega a las horas pedidas.<br>
+dibuja (si ya no vale, se quita). Dentro de uno de esos escalones la rosa también se comprueba: el «max» (y el
+«desde») que escribiría la pastilla tiene que aguantar con las condiciones exactas de ahora y no contradecir el %; si
+no, se quita, la rosa pasa a gris y se calcula para las condiciones exactas. Entre dos direcciones calculadas, el
+límite de la pastilla lleva 0.1 kn menos y un «≈». Los límites se escriben con un decimal, «max» hacia abajo y «desde»
+hacia arriba. Los avisos dicen también si el pronóstico de viento se acabó, empieza más tarde que ahora o no llega a
+las horas pedidas.<br>
 <b>Ajuste a la plot.</b> El cálculo se compara con la plot en cada una de sus direcciones, tal cual; la ventana dice
 cuántas se compararon, y si no son todas no hay ajuste.</p>
 <h3>Rumbo</h3>
@@ -15121,6 +15137,27 @@ def dp_vessel_norm(v):
     return nv
 
 
+def dp_kn_down(x):
+    """Un límite «hasta» escrito con un decimal, redondeado hacia ABAJO (nunca más de lo calculado)."""
+    return f"{math.floor(float(x) * 10 + 1e-9) / 10:.1f}"
+
+
+def dp_kn_up(x):
+    """Un límite «desde» escrito con un decimal, redondeado hacia ARRIBA."""
+    return f"{math.ceil(float(x) * 10 - 1e-9) / 10:.1f}"
+
+
+def _json_no_dupes(pairs):
+    """Para leer un archivo de barco: una clave repetida (p. ej. la potencia de un grupo dos veces) es un error,
+    no «la última gana»."""
+    out = {}
+    for k_, x in pairs:
+        if k_ in out:
+            raise ValueError(f"«{k_}» is written twice in the file")
+        out[k_] = x
+    return out
+
+
 def dp_parse_pwcf(txt):
     """«Potencia tras perder un grupo» escrita: vacío → None; «900» → 900 (cualquier grupo); «A=900, B=1100» (o
     «A: 900») → {grupo: kW}. ValueError si no se entiende."""
@@ -15139,7 +15176,10 @@ def dp_parse_pwcf(txt):
         m_ = re.match(r"\s*([^=:]+?)\s*[=:]\s*([0-9]+(?:[.,][0-9]+)?)\s*$", tok)
         if not m_:
             raise ValueError(tok.strip())
-        out[m_.group(1)] = float(m_.group(2).replace(",", "."))
+        g_ = m_.group(1).strip()
+        if g_ in out:                                    # (dos veces el mismo grupo: no se elige uno a escondidas)
+            raise ValueError(f"group {g_} written twice")
+        out[g_] = float(m_.group(2).replace(",", "."))
     if not out or not all(x >= 0 for x in out.values()):
         raise ValueError(t)
     return out
@@ -15425,6 +15465,48 @@ def _dp_env_qsig(env):
             tuple(sorted(sea(x) for x in (env.get("_alt") or {}).get("waves") or ())))
 
 
+def dp_env_rotate(env, dh):
+    """El mismo entorno visto con la proa dh grados más a estribor: todas las direcciones relativas, dh menos."""
+    def rot(x):
+        return None if not x else (x[0], (x[1] - dh) % 360) if len(x) == 2 else (x[0], x[1], (x[2] - dh) % 360)
+    out = dict(env)
+    for k_ in ("wind", "current", "windsea"):
+        if env.get(k_):
+            out[k_] = rot(env[k_])
+    out["waves"] = [rot(x) for x in env.get("waves") or ()]
+    if env.get("_alt"):
+        out["_alt"] = dict(env["_alt"], waves=[rot(x) for x in env["_alt"].get("waves") or ()],
+                           windsea=rot(env["_alt"].get("windsea")))
+    return out
+
+
+def dp_plot_limit_min(plot, a, b):
+    """El límite MÁS BAJO de la plot entre las direcciones a y b (por el camino corto): el de los extremos o el de
+    algún punto de la plot que caiga dentro (entre dos puntos, el límite va en línea recta)."""
+    span = (b - a) % 360
+    cand = [dp_plot_limit(plot, a), dp_plot_limit(plot, b)]
+    cand += [float(v) for d_, v in plot if 0 < (float(d_) - a) % 360 < span]
+    return min(cand)
+
+
+def dp_env_verify(vessel, env, case, rdir, lim, lim_lo, u):
+    """¿Lo que la pastilla publicaría de la rosa vale para el entorno EXACTO de ahora (la rosa puede ser la de unas
+    entradas casi iguales)? Por la dirección del viento de ahora: que aguante en «max» (y en «desde», si lo hay), con
+    cada hipótesis de olas; y que no se contradiga con el %: rojo con el viento de ahora dentro de la franja."""
+    if lim is None:
+        return True
+    w = (env.get("wind") or (0.0, 0.0))[0]
+    if lim > 0 and u is not None and not dp_bad(u) and u >= 100 and lim_lo - 1e-9 <= w <= lim + 1e-9:
+        return False
+    for e_ in dp_env_variants(env):
+        eo = dp_grow_env(e_)
+        if lim > 0 and not dp_holds(vessel, eo(rdir, lim), case):
+            return False
+        if lim_lo > 0 and not dp_holds(vessel, eo(rdir, lim_lo), case):
+            return False
+    return True
+
+
 def dp_wind10(d):
     """La serie de viento del DP, a 10 m: [(t, kn, de dónde)] — la guardada antes de pasar a la altura que se ve
     (modelo o DTN); si no la hay, la que hay (que entonces está a 10 m)."""
@@ -15506,7 +15588,7 @@ def dp_state(st, d, t, hdg):
     absolutas), wind (kn, de dónde), lim (viento máx. por ese lado), group, missing, nodata…} o None.
     Sin datos de viento: nodata (gris), nunca 0 % en verde. Falta corriente u olas: incompleto (mínimo naranja)."""
     c = dp_conf(st)
-    if c is None or hdg is None or not d:
+    if c is None or hdg is None or not d or not _fin(hdg):   # (un rumbo que no es un número: como sin rumbo)
         return None
     case, mode = c.get("case", "wcf"), c.get("mode", "model")
     env, ab = dp_env_at(d, t, hdg)
@@ -15551,11 +15633,18 @@ def dp_state(st, d, t, hdg):
         out["power_status"] = dp_power_status(v, case)     # (potencia tras la falla: escrita, supuesta o nada)
         out["power_assumed"] = out["power_status"] != "known"
         out["waves_derived"] = bool(env.get("_derived"))
-        ekey = ("env", _dp_env_qsig(env), dp_ckey(c, levels=False))   # (la envolvente, ligada a SUS entradas:
-        rel, fresh = dp_env_async(ekey, v, env, case, (dp_ckey(c, levels=False), d.get("pos")))   #  DP_Q)
+        ck_ = dp_ckey(c, levels=False)
+        ekey = ("env", _dp_env_qsig(env), ck_)             # la envolvente: por escalones de sus entradas (DP_Q), para
+        xkey = ("envx", ekey[1], _dp_env_sig(env), ck_)    #  no rehacerla a cada minuto; o la de las entradas exactas
+        cfg_ = (ck_, d.get("pos"))
+        exact_ = xkey in _DP_ENV
+        rel, fresh = dp_env_async(xkey if exact_ else ekey, v, env, case, cfg_)
         if rel == "error":
             out["env_error"], rel = True, None
         out["pending"] = not fresh
+        out["env_exact"] = exact_
+        if exact_ and fresh and rel:                       # (la de las entradas exactas pasa a ser la de su escalón)
+            _DP_ENV[ekey] = rel
     out["stale"] = not fresh                             # (la de antes, del mismo barco: atenuada, «updating…»)
     out["env"] = dp_env_draw(rel, hdg, 2) if rel else []
     out["env_lo"] = dp_env_draw(rel, hdg, 1) if rel and any(x[1] > 0 for x in rel) else []
@@ -15565,6 +15654,11 @@ def dp_state(st, d, t, hdg):
         out["lim"] = dp_band_at(rel, wind[1])[1] if rel and fresh else None
         out["lim_approx"] = bool(rel) and not any(abs(((r[0] - wind[1] + 180) % 360) - 180) < 1e-9 for r in rel)
     out["lim_lo"] = dp_band_at(rel, wind[1])[0] if rel and fresh and out["env_lo"] else 0.0
+    if mode == "model" and rel and fresh and not out.get("env_exact") and \
+            not dp_env_verify(v, env, case, wind[1], out["lim"], out["lim_lo"], out["u"]):
+        out.update(lim=None, lim_lo=0.0, stale=True, pending=True, env_unverified=True)   # (la de unas entradas
+        dp_env_async(xkey, v, env, case, cfg_)            #  casi iguales no vale para las de ahora: provisional, sin
+        #  «max», y se calcula la de las entradas exactas)
     lv = dp_level(out["u"], c, t)
     out["floor_warn"] = bool(out.get("wcf_incomplete") or (mode == "model" and (
         miss or env.get("_wave_mismatch") or out.get("power_assumed"))))        # (en modo plot, las olas y la
@@ -15651,8 +15745,9 @@ def _dp_series_calc(c_, d_, h_, hours):
     case = c_.get("case", "wcf")
     v_bad = c_.get("mode") != "plot" and dp_vessel_check(v_)
     p_assumed = c_.get("mode") != "plot" and not v_bad and dp_power_assumed(v_, case)
-    if c_.get("mode") == "plot" and dp_plots_check(c_.get("plot")):   # (plots que no cuadran: sin calcular)
-        v_bad = True
+    if c_.get("mode") == "plot" and (dp_plots_check(c_.get("plot"))
+                                     or dp_plot_check((c_.get("plot") or {}).get(case) or [])):
+        v_bad = True                                     # (plots que no sirven o no cuadran: sin calcular)
     for t in hours:
         env, _ = dp_env_at(d_, t, h_)
         if env.get("_invalid") or v_bad:                 # (datos que no sirven: sin calcular, en gris)
@@ -15662,15 +15757,21 @@ def _dp_series_calc(c_, d_, h_, hours):
         if w is None:                                    # (sin viento esa hora: un hueco DE VERDAD, que se queda en
             out.append((t, None, None))                  #  la serie: ni se pinta ni lo tapan las horas de al lado)
             continue
-        if c_.get("mode") == "plot":
-            out.append((t, dp_plot_utilization(c_["plot"][case], w[0], w[1]), False))
-        else:
-            out.append((t, dp_utilization_env(v_, env, case)[0],
-                        bool(env.get("_missing") or env.get("_wave_mismatch") or p_assumed)))
+        if c_.get("mode") == "plot":                     # lo peor de TODA la celda de rumbo (±DP_HDG_HALF): con
+            pl_ = c_["plot"][case]                       #  plot, exacto (el límite más bajo en ese margen)
+            lim_ = dp_plot_limit_min(pl_, (w[1] - DP_HDG_HALF) % 360, (w[1] + DP_HDG_HALF) % 360)
+            u_ = 100.0 * (w[0] / lim_) ** 2 if math.isfinite(lim_) and lim_ > 0 else float("nan")
+            out.append((t, u_, False))
+        else:                                            # (con el modelo, el peor de los dos bordes y el centro)
+            u_ = max((dp_utilization_env(v_, dp_env_rotate(env, dh), case)[0]
+                      for dh in (-DP_HDG_HALF, 0.0, DP_HDG_HALF)), key=lambda x: (not (x <= x), x))
+            out.append((t, u_, bool(env.get("_missing") or env.get("_wave_mismatch") or p_assumed)))
     return out
 
 
 DP_STEP_S = 900            # la banda y los avisos: el DP cada 15 min en todo el pronóstico…
+DP_HDG_CELL = 0.1          # …con el rumbo por celdas de 0.1° (como un giro); cada serie vale para TODA su celda:
+DP_HDG_HALF = DP_HDG_CELL / 2   #  lo peor entre sus bordes, para que otro rumbo de la celda no esconda nada
 
 
 def dp_series_times(d, c=None, hdg=None):
@@ -15905,8 +16006,11 @@ def dp_env_async(key, vessel, env, case, cfg=None):
         else:
             _DP_JOB["last"] = (cfg, r_)
             return r_, True
-    if _DP_JOB["want"] is None or _DP_JOB["want"][0] != key:   # (la misma ya en marcha: no se vuelve a empezar)
-        _DP_JOB["want"] = (key, json.loads(json.dumps(vessel)), dict(env), case, cfg)
+    w_ = _DP_JOB["want"]
+    same_cell = (w_ is not None and key[0] == "envx" and w_[0][0] == "envx" and w_[0][1] == key[1]
+                 and w_[0][3] == key[3])               # (una exacta del mismo escalón ya en marcha: se deja acabar;
+    if (w_ is None or w_[0] != key) and not same_cell:  #  si no, con entradas que cambian a cada segundo no
+        _DP_JOB["want"] = (key, json.loads(json.dumps(vessel)), dict(env), case, cfg)   #  acabaría nunca)
     th = _DP_JOB["thread"]
     if th is None or not th.is_alive():
         def work():
@@ -16013,8 +16117,12 @@ def dp_heading(app):
     mode = c.get("map_hdg_mode")
     if mode not in ("auto", "manual"):                   # (como el mapa: con un rumbo escrito, manual)
         mode = "manual" if man is not None else "auto"
-    if mode == "manual" and man is not None:
-        return float(man) % 360
+    if mode == "manual" and man is not None:             # (escrito: tiene que ser un número de verdad; uno que no
+        try:                                             #  lo es —NaN, texto— no da un rumbo: «sin rumbo», gris)
+            h = float(man)
+        except (TypeError, ValueError):
+            return None
+        return h % 360 if math.isfinite(h) else None
     inst = getattr(app, "inst", None)
     h = inst._get("hdg", time.time()) if inst is not None else None
     return float(h) % 360 if h is not None and _fin(h) else None
@@ -16026,7 +16134,8 @@ def dp_series(st, d, hdg):
     c = dp_conf(st)
     if c is None or hdg is None or not d or not dp_wind10(d):
         return []
-    key = (id(d), round(hdg, 1), dp_ckey(c, levels=False))   # (el rumbo EXACTO, a 0.1° como un giro: la banda y
+    hdg = round(hdg / DP_HDG_CELL) * DP_HDG_CELL % 360        # (la celda de 0.1°; 359.99° y 0° son la misma)
+    key = (id(d), round(hdg, 1), dp_ckey(c, levels=False))   # (el rumbo, por celdas de 0.1°: la banda y
     _DP_SER["shown"] = _DP_SER.get("shown")                   #  los avisos de otro rumbo no valen para este)
     cache = _DP_SER["cache"]
     err = _DP_SER["err"].get(key)
@@ -16104,25 +16213,41 @@ def dp_alert_check(app):
         hours = 6.0
     now = time.time()
     wt = [r[0] for r in dp_wind10(d) if r[1] is not None]   # (el viento del DP, el de 10 m: la altura que se vea
-    cover = "none" if not wt else "expired" if max(wt) < now - 1800 else \
-        "partial" if max(wt) < now + hours * 3600 else "ok"   #  no cambia nada)
-    if cover != getattr(app, "_dp_cover", "ok"):         # cobertura del pronóstico en [ahora, ahora + horas]: una
-        if cover == "none":                              #  vez cada vez que cambia
+    end_h = now + hours * 3600                                 #  no cambia nada)
+    if not wt:                                           # cobertura del pronóstico en [ahora, ahora + horas], por
+        cover = ("none", None)                           #  los dos lados: una vez cada vez que cambia
+    elif max(wt) < now:
+        cover = ("expired", max(wt))
+    elif min(wt) > end_h:
+        cover = ("later", min(wt))
+    else:
+        cover = ("late" if min(wt) > now else "ok", min(wt), "short" if max(wt) < end_h else "ok", max(wt))
+    if cover != getattr(app, "_dp_cover", None):
+        if cover[0] == "none":
             dp_notify(app, "DP could not be calculated: there is no wind forecast", COL["dim"])
-        elif cover == "expired":
-            dp_notify(app, f"DP could not be calculated: the wind forecast ended at {local(max(wt), d['off'])}",
+        elif cover[0] == "expired":
+            dp_notify(app, f"DP could not be calculated: the wind forecast ended at {local(cover[1], d['off'])}",
                       COL["dim"])
-        elif cover == "partial":
-            dp_notify(app, f"DP warnings only until {local(max(wt), d['off'])}: the wind forecast ends there",
-                      COL["dim"])
+        elif cover[0] == "later":
+            dp_notify(app, f"DP could not be calculated for the next {hours:.0f} h: the wind forecast starts at "
+                      f"{local(cover[1], d['off'])}", COL["dim"])
+        else:
+            parts = ([f"starts only at {local(cover[1], d['off'])}"] if cover[0] == "late" else []) + \
+                    ([f"ends at {local(cover[3], d['off'])}"] if cover[2] == "short" else [])
+            if parts:
+                dp_notify(app, "DP warnings incomplete: the wind forecast " + " and ".join(parts), COL["dim"])
     app._dp_cover = cover
-    if cover in ("none", "expired"):
+    if cover[0] in ("none", "expired", "later"):
         return
-    ser = dp_series(st, d, hdg)                          # (None: se está calculando, o es de otro rumbo)
+    ser = dp_series(st, d, hdg)                          # (None: se está calculando, o es de otra celda de rumbo)
     samples = list(ser or [])
     sd_now = dp_state(st, d, now, hdg) or {}             # «ahora», siempre con el cálculo exacto de la pastilla
-    if sd_now.get("u") is not None:                      #  (con este rumbo y estos datos): un cruce de ahora no
-        samples.append((now, sd_now["u"], bool(sd_now.get("floor_warn"))))   #  se esconde tras una caché
+    if sd_now.get("nodata"):                             #  (con este rumbo y estos datos): un cruce, un «sin viento»
+        samples.append((now, None, None))                #  o un dato inválido de ahora no se esconden tras una caché
+    elif sd_now.get("u") is None or sd_now.get("invalid") or sd_now.get("plotbad"):
+        samples.append((now, float("nan"), True))
+    else:
+        samples.append((now, sd_now["u"], bool(sd_now.get("floor_warn"))))
     if not samples:
         return
     warn, alarm, _ = dp_thresholds(c)
@@ -19005,10 +19130,10 @@ class MapWindow(Frameless):
                 if sd.get("lim_lo", 0) >= 0.5 and best_shown:
                     pass                                  # (el rumbo recomendado es lo útil; la franja, en la figura)
                 elif sd.get("lim_lo", 0) >= 0.5:
-                    l2 += (f"\n(would hold only with {sd['lim_lo']:.0f}–{sd['lim']:.0f} kn of wind from "
+                    l2 += (f"\n(would hold only with {dp_kn_up(sd['lim_lo'])}–{dp_kn_down(sd['lim'])} kn of wind from "
                            f"{cardinal(sd['wind'][1])})")
                 else:
-                    l2 += f"\nmax {'≈' if sd.get('lim_approx') else ''}{sd['lim']:.0f} kn from {cardinal(sd['wind'][1])}"
+                    l2 += f"\nmax {'≈' if sd.get('lim_approx') else ''}{dp_kn_down(sd['lim'])} kn from {cardinal(sd['wind'][1])}"
         f1, f2 = font(TYPE["value"] * k * 1.1, True), font(TYPE["line"] * k * 0.95)
         fm1, fm2 = QFontMetricsF(f1), QFontMetricsF(f2)
         maxw = max(M.width() * 0.34, 150 * k)            # (sin meterse debajo del rumbo, arriba en el centro)

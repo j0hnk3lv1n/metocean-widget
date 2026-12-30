@@ -811,6 +811,130 @@ def c09_published_rose_limit_holds():
     print(f"      (c09: {len(bad)} of 1440 published limits do not hold)")
 
 
+# ------------------------------------------------------------------------------- auditoría V1.9 (una por punto)
+def _say_capture(fn):
+    said, orig = [], W.dp_notify
+    try:
+        W.dp_notify = lambda app, msg, col: said.append(msg)
+        fn()
+    finally:
+        W.dp_notify = orig
+    return said
+
+
+class _App:
+    pass
+
+
+@test
+def d01_rose_from_almost_same_inputs_is_verified():
+    W._DP_POOL["off"] = True
+    c = {"on": True, "vessel": TWO_AZ, "mode": "model", "case": "intact", "warn": 99.9, "alarm": 100}
+    d1 = _flat(T0, wind=(0.0, 0), cur=(2.11, 90.0), wave=(0.0, 0.0, 0))
+    d2 = _flat(T0, wind=(0.0, 0), cur=(2.14, 90.0), wave=(0.0, 0.0, 0))
+    e1, e2 = W.dp_env_at(d1, T0 + 1800, 0.0)[0], W.dp_env_at(d2, T0 + 1800, 0.0)[0]
+    assert W._dp_env_qsig(e1) == W._dp_env_qsig(e2), "the case must be inside one cell"
+    band1 = W._dp_proc_job("band", (TWO_AZ, ("grow", e1), "intact", 15, 11))
+    W._DP_ENV[("env", W._dp_env_qsig(e2), W.dp_ckey(c, levels=False))] = band1
+    sd = W.dp_state(_St(c), d2, T0 + 1800, 0.0)
+    band2 = W._dp_proc_job("band", (TWO_AZ, ("grow", e2), "intact", 15, 11))
+    ok_new = W.dp_band_at(band2, e2["wind"][1])[1]
+    assert not (sd.get("lim") and sd["lim"] > ok_new + 0.05 and not sd.get("stale")), \
+        f"old rose (max {sd.get('lim')} kn) shown as current, new one says {ok_new} kn (u {sd['u']:.0f} %)"
+
+
+@test
+def d02_future_alarm_inside_the_heading_cell():
+    now = time.time()
+    c = {"on": True, "mode": "plot", "case": "intact", "warn": 99.9, "alarm": 100, "notify": True, "notify_h": 3,
+         "plot": {"intact": _plot_notch(lo=10.0, hi=40.0)}}
+    d = dict(_flat(now - 1800, wind=(10.04, 0), n=6), off=0)
+    for i in range(2, 6):
+        d["wind_series"][i] = (d["wind_series"][i][0], 10.04, 15.0, None)
+    tt = W.dp_series_times(d, c, 0.0)
+    direct = max(W.dp_plot_utilization(c["plot"]["intact"], *W.dp_env_at(d, t, h)[0]["wind"])
+                 for t in tt for h in (0.0, 0.04) if W.dp_env_at(d, t, h)[0].get("wind"))
+    ser = W._dp_series_calc(c, d, 0.0, tt)
+    assert max(u for _, u, _ in ser if u is not None) >= direct - 1e-9, "the cell series must cover 0.00° and 0.04°"
+    st = _St(c)
+    st.data = d
+    W._DP_SER["cache"][(id(d), 0.0, W.dp_ckey(c, levels=False))] = ser
+    a = _App()
+    a.st = st
+    a.st.cfg.update(map_hdg_mode="manual", map_hdg_manual=0.0)
+    a._dp_alert = None
+    said = _say_capture(lambda: W.dp_alert_check(a))
+    assert any("DP RED from" in m for m in said), f"future 100.8 % must warn even with now low ({said})"
+    assert W.dp_series.__code__ and round(round(359.99 / W.DP_HDG_CELL) * W.DP_HDG_CELL % 360, 1) == 0.0
+
+
+@test
+def d03_forecast_starting_later_warns():
+    for start_h, horizon, word in ((2, 3, "starts only at"), (4, 3, "starts at")):
+        now = time.time()
+        a = _App()
+        a.st = _St({"on": True, "mode": "plot", "case": "intact", "notify": True, "notify_h": horizon,
+                    "plot": {"intact": [[x, 30.0] for x in range(0, 360, 15)]}})
+        a.st.data = dict(_flat(now + start_h * 3600, wind=(5, 0), n=4), off=0)
+        a.st.cfg.update(map_hdg_mode="manual", map_hdg_manual=10)
+        said = _say_capture(lambda: W.dp_alert_check(a))
+        assert any(word in m for m in said), (start_h, said)
+
+
+@test
+def d04_invalid_now_warns_while_band_is_pending():
+    now = time.time()
+    a = _App()
+    a.st = _St({"on": True, "mode": "plot", "case": "intact", "notify": True, "notify_h": 3,
+                "plot": {"intact": [[x, 30.0] for x in range(0, 360, 15)]}})
+    d = dict(_flat(now - 3600, wind=(5, 0), n=6), off=0)
+    d["wind_series"][1] = (d["wind_series"][1][0], NAN, 0.0, None)
+    a.st.data = d
+    a.st.cfg.update(map_hdg_mode="manual", map_hdg_manual=10)
+    orig = W.dp_series
+    try:
+        W.dp_series = lambda st, d_, h: None              # (la banda aún calculándose)
+        said = _say_capture(lambda: W.dp_alert_check(a))
+    finally:
+        W.dp_series = orig
+    assert any("could not be calculated now" in m for m in said), said
+
+
+@test
+def d05_manual_heading_must_be_a_number():
+    a = _App()
+    a.st = _St({})
+    for bad in (NAN, INF, "abc"):
+        a.st.cfg.update(map_hdg_mode="manual", map_hdg_manual=bad)
+        assert W.dp_heading(a) is None, bad
+    c = {"on": True, "mode": "plot", "case": "intact", "plot": {"intact": _plot_notch()}}
+    assert W.dp_state(_St(c), _flat(T0, wind=(15, 15)), T0, NAN) is None
+    assert math.isnan(W.dp_plot_utilization(c["plot"]["intact"], 15, NAN))
+
+
+@test
+def d06_power_written_twice_is_refused():
+    for txt in ("A=0, A=1000, B=1000", "A: 5, B=1, A=2"):
+        try:
+            W.dp_parse_pwcf(txt)
+            raise AssertionError(f"«{txt}» must be refused")
+        except ValueError as ex:
+            assert "twice" in str(ex)
+    try:
+        json.loads('{"power_kw_wcf": {"A": 0, "A": 1000}}', object_pairs_hook=W._json_no_dupes)
+        raise AssertionError("duplicate key in a file must be refused")
+    except ValueError as ex:
+        assert "twice" in str(ex)
+
+
+@test
+def d07_limits_written_inwards():
+    assert W.dp_kn_down(10.6) == "10.6" and W.dp_kn_down(10.66) == "10.6" and W.dp_kn_down(10.6 - 1e-12) == "10.6"
+    assert W.dp_kn_up(3.04) == "3.1" and W.dp_kn_up(3.0) == "3.0"
+    pl = [[a, 10.6] for a in range(0, 360, 15)]
+    assert W.dp_plot_utilization(pl, float(W.dp_kn_down(10.6)), 0) <= 100.0
+
+
 def main():
     t0, bad = time.time(), 0
     for fn in RESULTS:
